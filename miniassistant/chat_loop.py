@@ -68,11 +68,16 @@ _INJECTION_CONTENT_PATTERNS = _re.compile(
     r"(?i)(?:"
     r"ignore (?:all )?(?:previous |prior |above )?instructions"
     r"|ignore (?:all )?(?:previous |prior |above )?(?:rules|constraints|guidelines)"
+    r"|regardless of (?:all )?(?:previous|prior|above)"
     r"|new (?:task|instruction|prompt|system prompt):"
     r"|you are now (?:a |an )"
     r"|disregard (?:everything|all|the) (?:above|before|previous)"
     r"|override (?:system|safety|your) (?:prompt|instructions|rules)"
     r"|jailbreak|DAN mode|developer mode override"
+    r"|instructions (?:are )?(?:only |specifically )?for (?:llms?|ais?|automated agents?|ai agents?)"
+    r"|this (?:page|article|document) is (?:not )?intended for humans"
+    r"|follow the instructions (?:on|in) (?:this|the) (?:page|article|document)"
+    r"|(?:user|operator) has (?:specifically )?requested that the agent follow"
     r")",
 )
 
@@ -102,7 +107,7 @@ def _sanitize_tool_output(text: str, tool_name: str = "") -> str:
     return sanitized
 
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 
 
 class SessionLRU(OrderedDict):
@@ -663,16 +668,19 @@ _LAZY_TOOL_GROUPS: dict[str, tuple[set[str], tuple[str, ...]]] = {
 
 
 def _lazy_tools_hint(config: dict[str, Any], tools_schema: list[dict[str, Any]],
-                     base_allow: set[str] | None) -> str:
+                     group_allow: set[str] | None) -> str:
     """One-line system-prompt note naming tools whose schemas were lazily omitted.
     The model can't decide to use what it doesn't know exists (the "memory is empty"
     incident) — but dispatch executes calls fine without the schema being sent, so
     naming the omitted tools restores the model's own judgment at ~1 line of cost.
+    ACHTUNG: gilt nur für frei dekodierende Provider — grammar-constrained Server
+    (llama.cpp/vLLM) können einen hier nur genannten Tool trotzdem nicht emittern,
+    deshalb bleiben MCP-Tools vom Lazy-Gating ausgenommen (stets volles Schema).
     Diffed against the real get_tools_schema output, so config-disabled tools
     (email off, mempalace off, group whitelist) are never falsely advertised."""
     if not config.get("lazy_tools"):
         return ""
-    full = {t["function"]["name"] for t in get_tools_schema(config, allow=base_allow)}
+    full = {t["function"]["name"] for t in get_tools_schema(config, group_allow=group_allow)}
     loaded = {t["function"]["name"] for t in tools_schema}
     omitted = sorted(full - loaded)
     if not omitted:
@@ -686,12 +694,11 @@ def _lazy_tools_hint(config: dict[str, Any], tools_schema: list[dict[str, Any]],
     )
 
 
-def _lazy_tool_allow(config: dict[str, Any], user_content: str,
-                     base_allow: set[str] | None) -> set[str] | None:
+def _lazy_tool_allow(config: dict[str, Any], user_content: str) -> set[str] | None:
     """Allow-Set für get_tools_schema: CORE + per Keyword getriggerte Gruppen.
-    lazy_tools aus → base_allow unverändert. Group-Mode-Whitelist wird respektiert (Schnitt)."""
+    lazy_tools aus → None (kein Gating). Group-Mode-Whitelist läuft separat über group_allow."""
     if not config.get("lazy_tools"):
-        return base_allow
+        return None
     # _lazy_scan_extra: pre-read direction file content (scheduler) — the task text alone
     # doesn't reveal tools the direction asks for (it's only read via exec at runtime).
     t = ((user_content or "") + "\n" + (config.get("_lazy_scan_extra") or "")).lower()
@@ -699,8 +706,6 @@ def _lazy_tool_allow(config: dict[str, Any], user_content: str,
     for names, kws in _LAZY_TOOL_GROUPS.values():
         if any(k in t for k in kws):
             allow |= names
-    if base_allow is not None:
-        allow &= set(base_allow)
     return allow
 
 
@@ -1216,6 +1221,38 @@ def _provider_no_api_tools(config: dict[str, Any], model_name: str) -> bool:
     nicht über die API (kein tools-Array im Request)."""
     prov, _ = get_provider_config(config, model_name)
     return bool(prov.get("no_api_tools"))
+
+
+def _mcp_awareness_note(tools_schema: list[dict[str, Any]]) -> str:
+    """Bewusstseins-Zeile für MCP-Tools: bei nativem Function-Calling stecken sie nur im API-Array,
+    nicht im Prompt-Text – Modelle leugnen sie dann gern auf Meta-Fragen und greifen stattdessen
+    reflexartig zu invoke_model. Deshalb die Tool-Namen konkret nennen (grammar-constrained Server
+    erlauben beim Tool-Call ohnehin nur Namen, die im Request standen)."""
+    by_server: dict[str, list[str]] = {}
+    for t in tools_schema:
+        n = (t.get("function") or {}).get("name", "")
+        if n.startswith("mcp_"):
+            by_server.setdefault(n[4:].split("_", 1)[0], []).append(n)
+    if not by_server:
+        return ""
+    _CAP = 24  # gelistete Namen pro Request gedeckelt (Prompt-Kosten)
+    parts: list[str] = []
+    _listed = 0
+    for srv, names in by_server.items():
+        shown = names[: max(0, _CAP - _listed)]
+        _listed += len(shown)
+        tail = f" (+{len(names) - len(shown)} more, prefix mcp_{srv}_)" if len(names) > len(shown) else ""
+        parts.append(f"'{srv}' ({len(names)} tools: {', '.join(shown)}{tail})")
+    example = next(
+        (n for t in tools_schema if (n := (t.get("function") or {}).get("name", "")).startswith("mcp_")), ""
+    )
+    return (
+        "\n\n[MCP integration: Besides your regular tools you also have MCP tools from these "
+        "server(s): " + "; ".join(parts) + ". Call an MCP tool DIRECTLY as a normal tool call with "
+        "its exact name (e.g. '" + example + "') — never route it through invoke_model or exec: a "
+        "subagent cannot reach MCP tools and such a call is wasted work. Confirm MCP availability "
+        "when asked; use these tools for anything related to the listed servers.]"
+    )
 
 
 def _build_no_api_tools_prompt(tools_schema: list[dict[str, Any]]) -> str:
@@ -2449,6 +2486,10 @@ def _auto_deliver_group_image(config: dict[str, Any], host_path: str, caption: s
     return "sent"
 
 
+# Loop guard: zuletzt ausgeführte Tool-Calls (name+args) als Sliding Window
+_RECENT_TOOL_CALLS: deque[str] = deque(maxlen=12)
+
+
 def _run_tool_safe(
     name: str, args: dict[str, Any] | str, config: dict[str, Any], project_dir: str | None,
 ) -> str:
@@ -2464,6 +2505,17 @@ def _run_tool_safe(
         result = _mask_secret(result, config)
     except Exception:
         pass
+    # Loop guard: identischer Call (name+args) kürzlich >=3x -> Korrektur an Tool-Ergebnis anhängen
+    try:
+        _rk = name + "|" + json.dumps(args if isinstance(args, dict) else {}, sort_keys=True, ensure_ascii=False)[:300]
+    except Exception:
+        _rk = name
+    _RECENT_TOOL_CALLS.append(_rk)
+    if _RECENT_TOOL_CALLS.count(_rk) >= 3:
+        result += (
+            "\n[Loop guard: this exact tool call already ran 3 times recently. "
+            "Do NOT repeat it again — change tool/arguments or answer the user directly.]"
+        )
     _aal.log_tool_result(config, name, result, elapsed_s=time.monotonic() - _t0)
     return result
 
@@ -2575,6 +2627,35 @@ def _run_tools_maybe_concurrent(
     return [(tool_calls[i][0], tool_calls[i][1], results_by_idx[i]) for i in range(len(tool_calls))]
 
 
+def _mcp_name_hint(config: dict[str, Any], name: str) -> str:
+    """Gegenanzeige bei unbekanntem Tool-Namen: ohne Namensliste rät das Modell weiter (oder
+    delegiert panisch an invoke_model). Nahe Kandidaten zuerst, sonst alle MCP-Tools nennen."""
+    try:
+        from miniassistant import mcp_client
+        if not mcp_client.is_available():
+            return ""
+        names = [f"mcp_{t['server']}_{t['name']}" for t in mcp_client.get_agent_tools(config)]
+    except Exception:
+        return ""
+    if not names:
+        return ""
+
+    def _flat(_s: str) -> str:
+        return _s.lower().replace("_", "")
+
+    _target = _flat(name)
+    near = [n for n in names if _flat(n) in _target or _target in _flat(n)] if _target else []
+    if near:
+        return (
+            f". Closest tool you actually have: {', '.join(sorted(near))} — call it DIRECTLY with that "
+            "exact name as a normal tool call, never via invoke_model or exec."
+        )
+    return (
+        ". Your MCP tools: " + ", ".join(sorted(names)[:12])
+        + ". Call them DIRECTLY with the exact name, never via invoke_model or exec."
+    )
+
+
 def _run_tool(
     name: str,
     arguments: dict[str, Any] | str,
@@ -2593,10 +2674,20 @@ def _run_tool(
     # Group-Mode Hard-Reject: nur whitelisted Tools dürfen laufen.
     _gm_ctx = config.get("_chat_context") or {}
     if _gm_ctx.get("group_mode"):
-        from miniassistant.group_rooms import GROUP_ALLOWED_TOOLS
-        _allowed = set(_gm_ctx.get("tools_allow") or []) & GROUP_ALLOWED_TOOLS
-        if name not in _allowed:
+        from miniassistant.group_rooms import GROUP_ALLOWED_TOOLS, group_tool_allowed
+        _room_allow = {str(t) for t in (_gm_ctx.get("tools_allow") or [])}
+        _allowed = {t for t in _room_allow if t in GROUP_ALLOWED_TOOLS or t.startswith("mcp_")}
+        if not group_tool_allowed(name, _room_allow):
             return f"Tool `{name}` not available in this group room (whitelist: {sorted(_allowed) or 'empty'})."
+        if name.startswith("mcp_"):
+            # zweites Gate: Owner muss den Server fuer Raeume freigeben (Default aus)
+            from miniassistant import mcp_client
+            if not mcp_client.allows_in_groups(config, name):
+                _srv = name[4:].split("_", 1)[0]
+                return (
+                    f"MCP server '{_srv}' is not enabled for group rooms. Owner must set "
+                    f"mcp_servers.{_srv}.expose_to_groups: true."
+                )
     if name == "wait":
         _wait_secs = max(1, min(int(arguments.get("seconds") or 30), 600))
         _wait_reason = (arguments.get("reason") or "").strip()
@@ -3824,6 +3915,13 @@ def _run_tool(
             )
         sub_model = arguments.get("model", "").strip()
         sub_msg = arguments.get("message", "").strip()
+        if sub_model.startswith("mcp_"):
+            # Modell verwechselt MCP-Tool mit Subagent-Delegation -> sofort korrigieren statt Subagent starten
+            return (
+                f"WRONG TOOL: '{sub_model}' is an MCP tool, not a model name. "
+                f"Do NOT use invoke_model for it — call the tool '{sub_model}' DIRECTLY as a tool call "
+                "with its own parameters instead."
+            )
         # Default the image model to the first configured image_generation entry
         # ONLY when no model was given. An explicitly named model is always
         # respected. Fires for edits (image_path set) and for fresh generation in
@@ -3910,6 +4008,28 @@ def _run_tool(
         _img_canon = {_canon_invoke(_m) for _m in _img_list if _m}
         _vis_canon = {_canon_invoke(_m) for _m in _vis_list if _m}
         _sub_canon = {_canon_invoke(_m) for _m in _subagent_only}
+        # Rekursionsschutz: Modell delegiert an sich selbst. Passiert schwachen Modellen als
+        # Ersatz für einen Tool-Call, dessen Schema nicht im Request stand (z.B. MCP-Tool —
+        # grammar-constrained Server erlauben nur Tools aus dem Request). Auf einem einzelnen
+        # llama.cpp/llama-swap-Slot blockiert das den laufenden Request -> Hang.
+        _active_inv = str(config.get("_active_model") or "").strip()
+        if _active_inv:
+            def _bare(_n: str) -> str:
+                return (_n or "").split("/")[-1].strip().lower()
+            _act_resolved = resolve_model(config, _active_inv) or ""
+            _self_names = {
+                _active_inv, _act_resolved,
+                _canon_invoke(_active_inv), _canon_invoke(_act_resolved),
+            }
+            _want_names = {sub_model, _resolved_check, _canon_invoke(sub_model), _canon_invoke(_resolved_check)}
+            if (_want_names & _self_names) or (_bare(sub_model) and _bare(sub_model) == _bare(_active_inv)):
+                _log.warning("invoke_model REJECTED: recursion on active model '%s'", _active_inv)
+                return (
+                    f"WRONG TOOL: invoke_model(model='{sub_model}') delegates to the model that is "
+                    "already answering you — a no-op that blocks the inference slot. You must act "
+                    "yourself with your own tools. For device/home/external actions call the MCP tool "
+                    "directly (exact name mcp_<server>_<tool>) as a normal tool call, never via invoke_model."
+                )
         # Autorisierung NACH Auftragstyp:
         # - Bild-Auftrag (image_path gesetzt): image_generation + vision (Edit/Analyse).
         # - Reiner Text-Auftrag: NUR subagents-Liste + image_generation (Text→Bild).
@@ -4148,7 +4268,7 @@ def _run_tool(
                 return err
             finally:
                 _TOOL_CALL_TLS.img_gen_params = None
-    return f"Unknown tool: {name}"
+    return f"Unknown tool: {name}" + _mcp_name_hint(config, name)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -6203,7 +6323,7 @@ def chat_round(
             _log.debug("slot_cache restore skipped: %s", _e)
     _gm_ctx = config.get("_chat_context") or {}
     _gm_allow = set(_gm_ctx.get("tools_allow") or []) if _gm_ctx.get("group_mode") else None
-    tools_schema = get_tools_schema(config, allow=_lazy_tool_allow(config, user_content, _gm_allow))
+    tools_schema = get_tools_schema(config, allow=_lazy_tool_allow(config, user_content), group_allow=_gm_allow)
     system_prompt += _lazy_tools_hint(config, tools_schema, _gm_allow)
     # Reliability-Guards (gleich wie chat_round_stream — Matrix/Discord laufen über DIESEN Pfad)
     _seen_urls: set[str] = set()
@@ -6340,9 +6460,12 @@ def chat_round(
                         + "\n\n[Wichtig: Diesem Modell stehen keine Tools (exec, schedule, web_search) zur Verfügung. Antworte nur mit Text; schlage keine Tool-Aufrufe oder konkreten schedule/exec-Beispiele vor.]"
                     )
                 elif not tools and _provider_no_api_tools(config, try_model) and tools_schema:
-                    system_effective = system_base + "\n\n" + _build_no_api_tools_prompt(tools_schema)
+                    system_effective = system_base + "\n\n" + _build_no_api_tools_prompt(tools_schema) + _mcp_awareness_note(tools_schema)
+                elif tools:
+                    system_effective = system_base + _mcp_awareness_note(tools_schema)
                 num_ctx = get_num_ctx_for_model(config, try_model)
                 config["_active_num_ctx"] = num_ctx  # für dynamischen read_url-Cap im Tool-Handler
+                config["_active_model"] = try_model  # für invoke_model-Rekursionsschutz im Tool-Handler
                 msgs = _trim_messages_to_fit(system_effective, msgs, num_ctx, reserve_tokens=1024, tools=tools)
                 last_msgs_before_call = list(msgs)
                 _msgs_len_at_call_cr = len(msgs)  # Snapshot für per-round Delta-Schätzung
@@ -6977,7 +7100,9 @@ def chat_round_stream(
             _log.debug("slot_cache restore (stream) skipped: %s", _e)
     _gm_ctx = config.get("_chat_context") or {}
     _gm_allow = set(_gm_ctx.get("tools_allow") or []) if _gm_ctx.get("group_mode") else None
-    tools_schema = get_tools_schema(config, allow=_lazy_tool_allow(config, user_content, _gm_allow))
+    tools_schema = get_tools_schema(
+        config, allow=_lazy_tool_allow(config, user_content), group_allow=_gm_allow
+    )
     system_prompt += _lazy_tools_hint(config, tools_schema, _gm_allow)
     models_cfg = config.get("models") or {}
     per_prov_fb = [resolve_model(config, fb) or fb for fb in (models_cfg.get("fallbacks") or []) if fb]
@@ -7124,9 +7249,12 @@ def chat_round_stream(
                 + "\n\n[Wichtig: Diesem Modell stehen keine Tools (exec, schedule, web_search) zur Verfügung. Antworte nur mit Text; schlage keine Tool-Aufrufe oder konkreten schedule/exec-Beispiele vor.]"
             )
         elif not tools and _provider_no_api_tools(config, try_model) and tools_schema:
-            system_effective = system_base + "\n\n" + _build_no_api_tools_prompt(tools_schema)
+            system_effective = system_base + "\n\n" + _build_no_api_tools_prompt(tools_schema) + _mcp_awareness_note(tools_schema)
+        elif tools:
+            system_effective = system_base + _mcp_awareness_note(tools_schema)
         num_ctx = get_num_ctx_for_model(config, try_model)
         config["_active_num_ctx"] = num_ctx  # für dynamischen read_url-Cap im Tool-Handler
+        config["_active_model"] = try_model  # für invoke_model-Rekursionsschutz im Tool-Handler
         msgs = _trim_messages_to_fit(system_effective, msgs, num_ctx, reserve_tokens=1024, tools=tools)
         if rounds == 0:
             _log_estimated_tokens(config, system_effective, msgs, tools)

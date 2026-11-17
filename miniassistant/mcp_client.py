@@ -1,20 +1,20 @@
 """MCP-Client — MiniAssistant verbindet sich zu MCP-Servern (stdio lokal, Streamable HTTP remote).
 
-Konfiguration: mcp_servers.<name> = {command, args, url, enabled, expose_to_agent, timeout}
+Konfiguration: mcp_servers.<name> = {command, args, url, headers, bearer_token, enabled, expose_to_agent, timeout}
 - stdio (lokal): command + args
-- remote (Streamable HTTP): url
-Server werden bei Bedarf verbunden (lazy connect), Tools über tools/list, Aufrufe über tools/call.
+- remote (Streamable HTTP): url, Auth optional über headers oder bearer_token (z. B. Home Assistant)
+Verbindung wird pro Aufruf aufgebaut (connect → initialize → operate → disconnect).
 """
 from __future__ import annotations
 
 import logging
 import os
+import time
+from contextlib import asynccontextmanager
+from datetime import timedelta
 from typing import Any
 
 _log = logging.getLogger("miniassistant.mcp_client")
-
-# In-Memory-Registry: name -> {"client": MCPClient, "tools": [Tool]}
-_clients: dict[str, Any] = {}
 
 # Bibliothek optional (install.sh: pip install -e '.[mcp]')
 try:
@@ -24,6 +24,23 @@ try:
     MCP_AVAILABLE = True
 except ImportError:
     MCP_AVAILABLE = False
+
+# mcp-SDK v1 erwartet timedelta als read-Timeout, v2 float-Sekunden
+_MCP_V1 = False
+if MCP_AVAILABLE:
+    from importlib.metadata import version as _pkg_version
+    try:
+        _MCP_V1 = _pkg_version("mcp").split(".")[0] == "1"
+    except Exception:
+        pass
+
+# Status-Cache letzter Verbindungstests: name -> {"ok": bool, "tools": int, "error": str}
+_connect_status: dict[str, dict[str, Any]] = {}
+
+# Discovery-Cache: name -> (zeitstempel, cfg-signatur, tools). Verhindert pro Chat-Request
+# einen vollen MCP-Handshake (connect+initialize+list_tools) gegen jeden Server.
+_TOOLS_CACHE_TTL = 60.0
+_tools_cache: dict[str, tuple[float, str, list]] = {}
 
 
 def is_available() -> bool:
@@ -47,15 +64,41 @@ def _server_config(config: dict[str, Any], name: str) -> dict[str, Any] | None:
     return (config.get("mcp_servers") or {}).get(name)
 
 
-async def _connect(name: str, cfg: dict[str, Any]) -> Any:
-    """MCP-Server verbinden (stdio oder HTTP)."""
+def _checked_config(config: dict[str, Any], name: str) -> dict[str, Any]:
+    cfg = _server_config(config, name)
+    if not cfg:
+        raise ValueError(f"MCP-Server '{name}' nicht konfiguriert")
+    if not cfg.get("enabled", True):
+        raise ValueError(f"MCP-Server '{name}' nicht aktiviert")
+    return cfg
+
+
+def _http_transport(url: str, cfg: dict[str, Any]) -> Any:
+    """Streamable-HTTP-Transport; Auth optional über headers/bearer_token."""
+    from mcp.client.streamable_http import streamable_http_client
+    headers = {str(k): str(v) for k, v in (cfg.get("headers") or {}).items()}
+    token = str(cfg.get("bearer_token") or "").strip()
+    if token and not any(k.lower() == "authorization" for k in headers):
+        headers["Authorization"] = f"Bearer {token}"
+    if not headers:
+        return streamable_http_client(url)
+    try:
+        # mcp-SDK v2: Header über eigenen HTTP-Client (Read-Timeout hoch, Server hält Antworten offen)
+        import httpx2
+        timeout = httpx2.Timeout(connect=30, read=300, write=30, pool=30)
+        return streamable_http_client(url, http_client=httpx2.AsyncClient(headers=headers, timeout=timeout))
+    except ImportError:
+        # mcp-SDK v1 (ohne httpx2): headers-Parameter direkt
+        return streamable_http_client(url, headers=headers)
+
+
+@asynccontextmanager
+async def _session(name: str, cfg: dict[str, Any]):
+    """MCP-Session aufbauen (stdio oder HTTP), initialisieren, danach sauber schließen."""
     url = (cfg.get("url") or "").strip()
     if url:
-        # Remote: Streamable HTTP
-        from mcp.client.streamable_http import streamable_http_client
-        transport = streamable_http_client(url)
+        transport = _http_transport(url, cfg)
     else:
-        # Lokal: stdio
         command = cfg.get("command")
         if not command:
             raise ValueError(f"MCP-Server '{name}' hat weder 'command' noch 'url'")
@@ -66,52 +109,35 @@ async def _connect(name: str, cfg: dict[str, Any]) -> Any:
         )
         transport = stdio_client(params)
 
-    session = await transport.__aenter__()
-    result = await session.initialize()
-    return {"transport": transport, "session": session}
-
-
-async def _disconnect(entry: Any) -> None:
-    try:
-        await entry["session"].close()
-    except Exception:
-        pass
-    try:
-        await entry["transport"].__aexit__(None, None, None)
-    except Exception:
-        pass
-
-
-async def _ensure_connected(config: dict[str, Any], name: str) -> Any:
-    """Verbinden, falls nicht bereits verbunden."""
-    cfg = _server_config(config, name)
-    if not cfg:
-        raise ValueError(f"MCP-Server '{name}' nicht konfiguriert")
-    if not cfg.get("enabled", True):
-        raise ValueError(f"MCP-Server '{name}' nicht aktiviert")
-
-    entry = _clients.get(name)
-    if entry:
-        return entry
-
-    entry = await _connect(name, cfg)
-    _clients[name] = entry
-    _log.info("MCP-Server '%s' verbunden", name)
-    return entry
+    timeout = float(cfg.get("timeout") or 60)
+    async with transport as streams:
+        read, write = streams
+        session_cm = ClientSession(read, write, timedelta(seconds=timeout) if _MCP_V1 else timeout)
+        async with session_cm as session:
+            await session.initialize()
+            yield session
 
 
 async def get_tools(config: dict[str, Any], name: str) -> list[Tool]:
-    """Tool-Discovery: tools/list."""
-    entry = await _ensure_connected(config, name)
-    result = await entry["session"].list_tools()
-    return result.tools
+    """Tool-Discovery: tools/list (Ergebnisse kurzzeitig gecacht, s. TTL)."""
+    cfg = _checked_config(config, name)
+    sig = repr(sorted((str(k), str(v)) for k, v in cfg.items()))
+    cached = _tools_cache.get(name)
+    if cached and cached[1] == sig and time.time() - cached[0] < _TOOLS_CACHE_TTL:
+        return cached[2]
+    async with _session(name, cfg) as session:
+        result = await session.list_tools()
+    tools = list(result.tools)
+    _tools_cache[name] = (time.time(), sig, tools)
+    _connect_status[name] = {"ok": True, "tools": len(tools)}
+    return tools
 
 
 async def call_tool(config: dict[str, Any], server_name: str, tool_name: str, args: dict[str, Any]) -> Any:
     """Tool aufrufen."""
-    entry = await _ensure_connected(config, server_name)
-    result = await entry["session"].call_tool(tool_name, args)
-    return result
+    cfg = _checked_config(config, server_name)
+    async with _session(server_name, cfg) as session:
+        return await session.call_tool(tool_name, args)
 
 
 def call_tool_sync(config: dict[str, Any], server_name: str, tool_name: str, args: dict[str, Any]) -> Any:
@@ -130,8 +156,10 @@ def call_tool_sync(config: dict[str, Any], server_name: str, tool_name: str, arg
 
 
 def get_agent_tools(config: dict[str, Any]) -> list[dict[str, Any]]:
-    """MCP-Tools für Agenten-Tool-Schema (synchron, lazy-connect im Hintergrund)."""
+    """MCP-Tools für Agenten-Tool-Schema (synchron, Discovery pro konfiguriertem Server)."""
     if not MCP_AVAILABLE:
+        if config.get("mcp_servers"):
+            _log.warning("MCP-Server konfiguriert aber 'mcp'-Bibliothek fehlt – Installation: pip install -e '.[mcp]'")
         return []
 
     import asyncio
@@ -151,11 +179,13 @@ def get_agent_tools(config: dict[str, Any]) -> list[dict[str, Any]]:
                 try:
                     tools = await get_tools(config, name)
                     for tool in tools:
+                        # mcp-SDK v1: inputSchema (camelCase), v2 (mcp_types): input_schema
+                        schema = getattr(tool, "inputSchema", None) or getattr(tool, "input_schema", None)
                         results.append({
                             "server": name,
                             "name": tool.name,
                             "description": tool.description or "",
-                            "input_schema": tool.inputSchema or {"type": "object", "properties": {}},
+                            "input_schema": schema or {"type": "object", "properties": {}},
                         })
                 except Exception as e:
                     _log.warning("MCP-Server '%s' Tool-Discovery fehlgeschlagen: %s", name, e)
@@ -169,37 +199,39 @@ def get_agent_tools(config: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 async def start_all_servers(config: dict[str, Any]) -> None:
-    """Alle aktivierten MCP-Server verbinden (Tool-Discovery beim Start)."""
+    """Alle aktivierten MCP-Server testen (Verbindung + Tool-Discovery beim Start)."""
     if not MCP_AVAILABLE:
         return
     for name in list_enabled_servers(config):
         try:
-            cfg = _server_config(config, name)
-            if not cfg:
-                continue
-            await _connect(name, cfg)
-            # Tool-Discovery durchführen
-            await get_tools(config, name)
-            _log.info("MCP-Server '%s' verbunden und Tools geladen", name)
+            tools = await get_tools(config, name)
+            _log.info("MCP-Server '%s' erreichbar, %d Tools geladen", name, len(tools))
         except Exception as e:
             _log.warning("MCP-Server '%s' konnte nicht verbunden werden: %s", name, e)
-            # Alte Verbindung entfernen, falls fehlerhaft
-            _clients.pop(name, None)
+            _connect_status[name] = {"ok": False, "error": str(e)}
 
 
 async def shutdown_all(config: dict[str, Any]) -> None:
-    """Alle MCP-Verbindungen schließen."""
-    for name in list(_clients.keys()):
-        try:
-            await _disconnect(_clients[name])
-        except Exception:
-            pass
-    _clients.clear()
+    """Status-Cache leeren (Verbindungen bestehen nur pro Aufruf)."""
+    _connect_status.clear()
 
 
 def is_connected(config: dict[str, Any], name: str) -> bool:
-    """Prüft, ob verbunden."""
-    return name in _clients
+    """Letzter Verbindungstest erfolgreich?"""
+    return bool(_connect_status.get(name, {}).get("ok"))
+
+
+def allows_in_groups(config: dict[str, Any], name: str) -> bool:
+    """Owner-Gate: darf ein MCP-Server in Group-Räumen (Multi-User) genutzt werden?
+    name = Server-Name oder tool-Name 'mcp_<server>_<tool>'. Default false — Geräte-Steuerung
+    (Licht, Schloss) soll nicht automatisch jedem Raum-Mitglied offenstehen. Freischalten:
+    mcp_servers.<name>.expose_to_groups: true, zusätzlich muss der Raum das Tool in tools_allow nennen."""
+    n = str(name or "")
+    server = n[4:].split("_", 1)[0] if n.startswith("mcp_") else n
+    cfg = _server_config(config, server)
+    if not cfg:
+        return False
+    return bool(cfg.get("expose_to_groups", False))
 
 
 def status(config: dict[str, Any], name: str) -> dict[str, Any]:
@@ -207,12 +239,15 @@ def status(config: dict[str, Any], name: str) -> dict[str, Any]:
     cfg = _server_config(config, name)
     if not cfg:
         return {"name": name, "configured": False}
+    last = _connect_status.get(name, {})
     return {
         "name": name,
         "configured": True,
         "enabled": cfg.get("enabled", True),
-        "connected": name in _clients,
+        "connected": bool(last.get("ok")),
         "transport": "http" if (cfg.get("url") or "").strip() else "stdio",
+        "tools": last.get("tools"),
+        "last_error": last.get("error"),
     }
 
 

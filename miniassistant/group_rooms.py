@@ -37,6 +37,15 @@ GROUP_ALLOWED_TOOLS = frozenset({
 DEFAULT_GROUP_TOOLS = ("web_search", "read_url", "check_url", "send_image", "read_recent_messages", "search_chat_history", "get_user_profile")
 
 
+def group_tool_allowed(name: str, allow: set[str]) -> bool:
+    """Raum-Whitelist-Check. MCP-Tools haben dynamische Namen (mcp_<server>_<tool>) und stehen
+    deshalb nicht in GROUP_ALLOWED_TOOLS — der Raum kann sie einzeln oder als Server-Präfix
+    ('mcp_<server>') eintragen. Schema-Auswahl und Dispatch nutzen dieselbe Funktion."""
+    if name in allow:
+        return True
+    return name.startswith("mcp_") and any(name.startswith(a + "_") for a in allow if a.startswith("mcp_"))
+
+
 # Per-User-Tageslimit: in-memory Zähler {(platform:room, sender): (iso-date, count)}.
 # Reset bei Restart und Datumswechsel — bewusst keine Persistenz (Limit ist Spam-Bremse,
 # kein Abrechnungssystem).
@@ -93,6 +102,8 @@ def get_room_settings(config: dict[str, Any], platform: str, target_id: str | No
         store = sect.get("channel_settings") or {}
     elif platform == "telegram":
         store = sect.get("chat_settings") or {}
+    elif platform == "minecraft":
+        store = sect.get("room_settings") or {}
     else:
         return {}
     val = store.get(target_id)
@@ -144,11 +155,16 @@ def build_group_chat_context(
         ctx["group_mode"] = False
         return ctx
     ctx["group_mode"] = True
-    # tools_allow auf Hard-Whitelist beschränken — auch wenn Owner Müll einträgt
+    # tools_allow auf Hard-Whitelist beschränken — auch wenn Owner Müll einträgt.
+    # MCP-Tools (mcp_<server>_<tool>) stehen nicht in GROUP_ALLOWED_TOOLS (dynamische Namen):
+    # der Raum muss sie explizit eintragen — voller Tool-Name oder Server-Präfix mcp_<server>.
     raw_allow = room_settings.get("tools_allow") or []
     if not isinstance(raw_allow, (list, tuple, set)):
         raw_allow = []
-    ctx["tools_allow"] = sorted({str(t).strip() for t in raw_allow if isinstance(t, str)} & GROUP_ALLOWED_TOOLS)
+    _names = {str(t).strip() for t in raw_allow if isinstance(t, str)}
+    ctx["tools_allow"] = sorted(
+        (_names & GROUP_ALLOWED_TOOLS) | {t for t in _names if t.startswith("mcp_")}
+    )
     # Modell-Switching (Owner-Schalter pro Raum): aus (default) → /model & /models bleiben
     # geblockt, Raum läuft auf Default-Modell. An → models_allow = wählbare Modelle
     # (leer = alle konfigurierten), model = persistiertes Raum-Modell (von /model gesetzt).
@@ -212,6 +228,48 @@ def ensure_default_group_settings(
     except Exception:
         pass
     return True
+
+
+def ensure_minecraft_room_entry(config: dict[str, Any], room: str) -> bool:
+    """Legt einen Raw-Proxy-Raum (Minecraft-Plugin) mit Standardwerten an, falls er noch
+    nicht in chat_clients.minecraft.room_settings steht. Persistiert atomar wie bei
+    Bot-Raumen. Gibt True zurück wenn der Eintrag neu erstellt wurde."""
+    if not room:
+        return False
+    cc = config.setdefault("chat_clients", {})
+    sect = cc.setdefault("minecraft", {})
+    store = sect.setdefault("room_settings", {})
+    if room in store:
+        return False
+    entry = {"context": "agent", "language": "auto"}
+    store[room] = dict(entry)
+    # Atomic save: Disk-State neu laden, nur UNSEREN Key setzen — verhindert dass
+    # parallele WebUI-Saves verloren gehen.
+    try:
+        from miniassistant.config import save_config_atomic as _save_atomic
+        def _apply(cfg):
+            _store = cfg.setdefault("chat_clients", {}).setdefault("minecraft", {}).setdefault("room_settings", {})
+            _store.setdefault(room, dict(entry))
+        _save_atomic(_apply)
+    except Exception:
+        pass
+    return True
+
+
+def normalize_minecraft_room_entry(entry: Any) -> dict | None:
+    """Rein validierend: {context, language} fuer einen Minecraft-Raum.
+    None => Eintrag loeschen. Andere Group-Mode-Felder (Tools/Auto-Context/Sandbox)
+    gibt es im Raw-Modus bewusst nicht — sie werden ignoriert."""
+    if not isinstance(entry, dict):
+        return None
+    ctx = str(entry.get("context") or "agent").strip().lower()
+    if ctx not in ("agent", "group"):
+        ctx = "agent"
+    import re as _re
+    lang = str(entry.get("language") or "auto").strip().lower()
+    if not _re.match(r"^(auto|[a-z]{2}(-[A-Z]{2})?)$", lang):
+        lang = "auto"
+    return {"context": ctx, "language": lang}
 
 
 def session_key(prefix: str, user_id: str, group_mode: bool) -> str:

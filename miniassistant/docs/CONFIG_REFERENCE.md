@@ -103,6 +103,9 @@ lazy_tools: false                         # OPT-IN (reliability-first). When tru
                                           #   tools load only when the user message contains a trigger keyword.
                                           #   Saves ~3.7k tokens on a typical turn. Risk: a deferred tool the
                                           #   model needs without a keyword match is unavailable that turn. default: false
+                                          #   MCP tools (mcp_<server>_<tool>) are NEVER gated: their names are
+                                          #   config-dynamic, and grammar-constrained servers (llama.cpp/vLLM)
+                                          #   can only emit tool calls whose schema was in the request.
 # --- Link-resolution guard: strips cited links that are genuinely dead (404/410) ---
 link_resolution_guard: true               # each cited link is resolved via the robust fetcher
                                           #   (curl_cffi Safari impersonation — gets through bot-protection

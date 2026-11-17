@@ -368,9 +368,18 @@ def get_think_for_model(config: dict[str, Any], model_name: str) -> bool | None:
     return True
 
 
-def get_tools_schema(config: dict[str, Any], *, allow: set[str] | None = None) -> list[dict[str, Any]]:
+def get_tools_schema(
+    config: dict[str, Any],
+    *,
+    allow: set[str] | None = None,
+    group_allow: set[str] | None = None,
+) -> list[dict[str, Any]]:
     """Tool-Schema für exec, optional web_search, optional schedule, optional invoke_model (Subagenten).
-    allow: wenn gesetzt, nur Tools mit Namen in dieser Menge zurückgeben (Group-Mode-Whitelist)."""
+    allow: Lazy-Keyword-Gating (nur Built-ins). MCP-Tools (mcp_*) bleiben IMMER drin — ihre
+    Namen sind config-dynamisch, und grammar-constrained Server (llama.cpp/vLLM) können nur
+    Tool-Namen emittern die im Request standen; ohne Schema ist der Call dort schlicht illegal.
+    group_allow: Raum-Whitelist (Group-Mode). MCP-Tools dürfen nur mit, wenn der Raum sie
+    explizit nennt (exakter Tool-Name oder Server-Präfix 'mcp_<server>')."""
     any_subagents = bool(config.get("subagents")) or any(
         (p.get("models") or {}).get("subagents")
         for p in (config.get("providers") or {}).values()
@@ -381,8 +390,24 @@ def get_tools_schema(config: dict[str, Any], *, allow: set[str] | None = None) -
         config.get("scheduler"),
         subagents=any_subagents,
     )
+
+    def _nm(t: dict[str, Any]) -> str:
+        return (t.get("function") or {}).get("name", "")
+
     if allow is not None:
-        schema = [t for t in schema if t.get("function", {}).get("name") in allow]
+        schema = [t for t in schema if _nm(t) in allow or _nm(t).startswith("mcp_")]
+    if group_allow is not None:
+        from miniassistant.group_rooms import group_tool_allowed
+        from miniassistant import mcp_client
+
+        def _group_ok(t: dict[str, Any]) -> bool:
+            n = _nm(t)
+            if not group_tool_allowed(n, group_allow):
+                return False
+            # Owner-Gate pro Server (mcp_servers.<name>.expose_to_groups, Default aus)
+            return not n.startswith("mcp_") or mcp_client.allows_in_groups(config, n)
+
+        schema = [t for t in schema if _group_ok(t)]
     return schema
 
 
@@ -413,16 +438,10 @@ def _tools_schema(
             "function": {
                 "name": "wait",
                 "description": (
-                    "Pause for a specified number of seconds within the current session, then automatically continue. "
-                    "Use ONLY after starting a background process via `exec` (build, download, slow command) when you need "
-                    "to give it time before checking results. The user sees a live countdown. "
-                    "After the wait you receive a prompt to continue — check progress, retry, or proceed. "
-                    "Maximum: 600 seconds (10 minutes). "
-                    "Do NOT use to delay a direct answer to the user. "
-                    "NEVER use after invoke_model, web_search, read_url, or check_url — these tools are SYNCHRONOUS: "
-                    "their results are returned immediately as tool output in the same round. There is nothing running "
-                    "in the background to wait for. Process the tool results directly. "
-                    "Unknown duration → `watch`. Future/recurring → `schedule`."
+                    "Pause this session N seconds (max 600), then continue automatically. Use ONLY after starting a "
+                    "background process via `exec` (build, download) — user sees a countdown, then you check progress. "
+                    "NEVER after synchronous tools (invoke_model, web_search, read_url, check_url) — their results "
+                    "arrive immediately. Unknown duration → `watch`; future/recurring → `schedule`."
                 ),
                 "parameters": {
                     "type": "object",
@@ -448,11 +467,8 @@ def _tools_schema(
             desc = "Search the web via SearXNG. Available engines: " + ", ".join(engine_ids) + ". Default is '" + (default_id or "") + "'. Only specify engine if the user explicitly requests a different one."
         if any("vpn" in k.lower() for k in engine_ids):
             desc += (
-                " **Connection/routing preference:** When the user says to use a specific connection or VPN"
-                " (e.g. 'use vpn1', 'search via VPN', 'use this connection'), treat it as a session-wide preference:"
-                " apply the matching engine to ALL subsequent web_search calls AND the matching proxy to ALL read_url calls"
-                " until the user says otherwise. Engine and proxy names correspond (e.g. 'vpn'/'vpn1' engine↔proxy,"
-                " 'vpn2' engine↔proxy, 'main'/'direct' engine↔proxy)."
+                " **Routing:** if the user requests a specific connection/VPN, apply the matching engine to ALL "
+                "subsequent web_search calls AND the matching proxy to ALL read_url calls until told otherwise."
             )
         schema.append({
             "type": "function",
@@ -474,7 +490,7 @@ def _tools_schema(
         "type": "function",
         "function": {
             "name": "check_url",
-            "description": "Check if a URL is reachable (HTTP request, follows redirects). Use this tool ONLY when the user explicitly asks to verify, check or test links/URLs (e.g. 'check these links', 'verify the URLs'). Do not use for every link you mention; only when link verification is requested.",
+            "description": "Check if a URL is reachable (follows redirects). ONLY when the user explicitly asks to verify/check links — not for every mentioned link.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -489,18 +505,11 @@ def _tools_schema(
         "function": {
             "name": "read_url",
             "description": (
-                "Read the content of a URL and return it as clean text. "
-                "Use for: web pages, docs, wikis, research, tracking results, any URL. HTML is auto-converted to text. "
-                "Set js=true if the page returns empty/minimal content (SPA/React) — try without js first. "
-                "Many tracking/lookup sites have direct URLs (e.g. site.com/tracking/NUMBER) — "
-                "always try read_url with the FULL URL including the query/number FIRST. "
-                "CANNOT fill forms or click buttons. Only if the site truly REQUIRES filling a form: "
-                "escalate to exec+Playwright (read docs/WEB_FETCHING.md). "
-                "Never guess URLs from memory — verify with web_search first. "
-                "Output is capped at max_chars (default 8000) and bounded by your context window. "
-                "If you see a '[... chars shown … remain …]' marker and need more, read the NEXT part by re-calling "
-                "with the same url and offset set to where the previous part ended — do NOT pull a whole large "
-                "document at once. Read only as much as the task actually needs."
+                "Read a URL as clean text (HTML auto-converted). Try the FULL URL including query/number first; "
+                "set js=true only if plain fetch returns empty (SPA). CANNOT fill forms or click — for that use "
+                "exec+Playwright (docs/WEB_FETCHING.md). Never guess URLs from memory — web_search first. "
+                "Large output: read the next chunk via offset (see truncation marker) instead of one giant call; "
+                "read only as much as the task needs."
             ),
             "parameters": {
                 "type": "object",
@@ -520,13 +529,10 @@ def _tools_schema(
         "function": {
             "name": "download_file",
             "description": (
-                "Download a binary file (image, PDF, archive, video etc.) from a URL and save it to disk. "
-                "Use this INSTEAD of `exec curl/wget` for binary downloads — sends Safari User-Agent + "
-                "Sec-Fetch headers + auto-Referer for known CDNs (Wikimedia Commons, Imgur, Reddit). "
-                "Bypasses bot-detection on 403/429 via curl_cffi Safari TLS impersonation. "
-                "For Wikimedia Commons images: first call read_url on the MediaWiki API "
-                "(commons.wikimedia.org/w/api.php?action=query&titles=File:NAME&prop=imageinfo&iiprop=url&format=json) "
-                "to get the real upload.wikimedia.org URL — never guess hash subdirs."
+                "Download a binary file (image/PDF/archive) to disk — use INSTEAD of exec curl/wget: sends "
+                "browser headers, auto-Referer for Wikimedia/Imgur/Reddit, TLS impersonation on 403/429. "
+                "Wikimedia Commons: get the real upload URL from the MediaWiki API first "
+                "(api.php?action=query&titles=File:NAME&prop=imageinfo&iiprop=url&format=json)."
             ),
             "parameters": {
                 "type": "object",
@@ -547,12 +553,12 @@ def _tools_schema(
             "type": "function",
             "function": {
                 "name": "schedule",
-                "description": "Manage scheduled tasks (geplante Jobs, Benachrichtigungen, Erinnerungen). ALWAYS use this instead of cron/crontab! action='create': new job. action='list': show all. action='remove': delete by id. To edit/change a schedule: list → remove old → create new (never leave old job running). To remove by time or description: first list to find the ID, then remove.",
+                "description": "Manage scheduled tasks (geplante Jobs, Benachrichtigungen, Erinnerungen). ALWAYS use this instead of cron/crontab! action='create'/'list'/'remove'. To edit: list → remove old → create new (never leave old job running).",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "action": {"type": "string", "enum": ["create", "list", "remove"], "description": "create (default), list, or remove"},
-                        "prompt": {"type": "string", "description": "Plain language task to execute at the scheduled time. Examples: 'List open issues from GitHub repo OWNER/REPO' or 'Search weather for City X from 3 sources and summarize'. NEVER put shell commands or exec:/tool syntax here — write WHAT to do, not HOW. NEVER paste a pre-written answer."},
+                        "prompt": {"type": "string", "description": "Plain language task — write WHAT to do, never shell commands, tool syntax, or pre-written answers."},
                         "command": {"type": "string", "description": "Shell command to run (optional). Output is included in prompt context if both set."},
                         "when": {"type": "string", "description": "Cron 5 fields in local system time (e.g. '30 7 * * *' = 7:30) or 'in 30 minutes' / 'in 1 hour'"},
                         "client": {"type": "string", "description": "Delivery target: 'matrix', 'discord', 'telegram', or 'none' (run but don't send anywhere). Omit to inherit current context (Matrix Room ID / Discord Channel ID / Telegram Chat ID shown in system prompt). If Platform is 'web' or 'api': ask the user which room/channel to deliver to, or use 'none' if they don't want a notification."},
@@ -569,12 +575,8 @@ def _tools_schema(
         "function": {
             "name": "search_chat_history",
             "description": (
-                "Search the chat history of the CURRENT room/channel for a keyword or phrase. "
-                "Use ONLY when the user explicitly asks to find/search something in past messages "
-                "('such in chat nach X', 'find Y in history', 'was hat Alice über Z gesagt'). "
-                "Returns matching messages with ±2 lines of context. "
-                "For regex search: wrap query in slashes like `/pattern/` (case-insensitive). "
-                "Do NOT use this proactively or for greetings — only on explicit search requests."
+                "Search the chat history of the CURRENT room for a keyword/phrase (regex: /pattern/). "
+                "Only on explicit search requests ('such in chat nach X', 'was hat Alice über Z gesagt') — never proactively."
             ),
             "parameters": {
                 "type": "object",
@@ -591,12 +593,9 @@ def _tools_schema(
         "function": {
             "name": "get_user_profile",
             "description": (
-                "Fetch a user's display name and profile picture (avatar) by their platform ID. "
-                "GROUP-ROOMS ONLY (matrix/discord). Use when the user asks about another participant's "
-                "avatar/profile picture or asks you to use someone's avatar as image-edit source. "
-                "Pass the FULL platform ID: matrix → `@user:server.tld`, discord → numeric user ID string. "
-                "Returns display_name + avatar_path (e.g. `/workspace/avatars/<id>.png`) — pass that path "
-                "to `invoke_model(image_path=…)` for editing. Returns 'no avatar set' if user has none."
+                "Fetch a user's display name and avatar by platform ID (GROUP-ROOMS only, matrix/discord). "
+                "matrix → `@user:server.tld`, discord → numeric ID string. "
+                "Returns display_name + avatar_path — pass that path to `invoke_model(image_path=…)` for editing."
             ),
             "parameters": {
                 "type": "object",
@@ -612,12 +611,8 @@ def _tools_schema(
         "function": {
             "name": "read_recent_messages",
             "description": (
-                "Fetch the last N messages of the CURRENT chat room/channel (Matrix or Discord). "
-                "Use when the user references prior context you did not see ('was sagst du dazu', 'lies das oben', "
-                "'was haben wir gerade besprochen', 'about that topic'). "
-                "Returns oldest→newest with sender, display name, body, and timestamp. "
-                "In group rooms with auto-context already enabled, call only if you need MORE than the auto-context provided. "
-                "Encrypted Matrix rooms without keys → body is empty; tell the user."
+                "Fetch the last N messages of the CURRENT chat room (Matrix/Discord), oldest→newest with sender. "
+                "Use when the user references prior context you did not see ('was sagst du dazu', 'lies das oben')."
             ),
             "parameters": {
                 "type": "object",
@@ -633,13 +628,9 @@ def _tools_schema(
         "function": {
             "name": "get_room_last_fire",
             "description": (
-                "Fetch the last automated fire (webhook or schedule) in the CURRENT chat room/channel, "
-                "including its full saved output. "
-                "Use when the user references something from a prior automated message in this room "
-                "('das von vorhin', 'die letzte Mail', 'antworte drauf', 'was war das Wetter') and you need "
-                "the original content to answer. "
-                "The system prompt 'Recent fires in this room' section shows pointers — call this tool to load "
-                "the actual output. Returns 'No recent ... fire in this room.' if nothing found."
+                "Load the last automated fire (webhook/schedule) of the CURRENT room including its full saved output. "
+                "Use when the user references a prior automated message ('das von vorhin', 'die letzte Mail') — "
+                "the system prompt only shows pointers, this tool loads the content."
             ),
             "parameters": {
                 "type": "object",
@@ -657,17 +648,11 @@ def _tools_schema(
             "function": {
                 "name": "webhook",
                 "description": (
-                    "Manage HTTP-triggered autonomous tasks. "
-                    "Actions: 'create' (new webhook+token), 'list', 'remove' (by id/name), 'info' (config + recent runs), 'last_output' (read latest file). "
-                    "The optional default 'prompt' runs on each fire; callers may also send 'prompt' or prepend 'extra_context' per HTTP request. "
-                    "If default prompt is empty: webhook is 'open' — every POST must supply its own prompt. "
-                    "BEFORE creating, if anything is unclear from the user request — ASK the user instead of guessing: "
-                    "(1) default prompt or open (caller-supplied each call)? "
-                    "(2) target — which Matrix room / Discord channel should receive the result, or silent (file-only)? "
-                    "(3) name (slug) — used for URL/output dir, optional. "
-                    "PROMPT WORDING: never write 'send it', 'post it', 'reply via matrix' etc. — the bot's response text is AUTOMATICALLY delivered to the configured chat (no send_email/send_image needed). Just describe WHAT to produce: e.g. 'Summarize as bullets', 'Format as table', 'Return JSON with fields x,y'. "
-                    "Confirm what was created and show the token + POST URL exactly once. After remove/edit also confirm. "
-                    "Read WEBHOOKS.md for body schema and examples."
+                    "Manage HTTP-triggered autonomous tasks. Actions: 'create', 'list', 'remove', 'info', 'last_output'. "
+                    "Default 'prompt' runs on each fire; callers can add 'prompt'/'extra_context' per POST; empty default = open webhook. "
+                    "BEFORE creating, ASK the user for anything unclear: default prompt (or open), delivery target "
+                    "(room/channel or silent), name. PROMPT WORDING: the bot's response is auto-delivered — describe WHAT "
+                    "to produce, never 'send it'/'post it'. After create: show token + POST URL exactly once. Details: WEBHOOKS.md."
                 ),
                 "parameters": {
                     "type": "object",
@@ -691,12 +676,9 @@ def _tools_schema(
             "function": {
                 "name": "watch",
                 "description": (
-                    "Monitor a condition in the background and notify when it's met. "
-                    "Use this when you start a long-running background task (nohup, download, build, etc.) "
-                    "and want to notify the user when it finishes — instead of saying 'I'll notify you' and doing nothing. "
-                    "Check types: 'file_exists:/path' (file appears), 'file_size_stable:/path' (download complete — size unchanged between checks), "
-                    "'pid_done:1234' (process exits), 'exec:shell_cmd' (command returns exit 0). "
-                    "The result is sent to the user automatically when the condition is met."
+                    "Monitor a background condition and notify the user when met — use instead of saying 'I'll notify you'. "
+                    "Check types: 'file_exists:/path', 'file_size_stable:/path' (download done), 'pid_done:1234', "
+                    "'exec:shell_cmd' (exit 0). Result is delivered automatically."
                 ),
                 "parameters": {
                     "type": "object",
@@ -716,7 +698,7 @@ def _tools_schema(
         "type": "function",
         "function": {
             "name": "save_config",
-            "description": "CALL THIS FUNCTION to actually update the config. Writing YAML in your response text does NOT save anything — you MUST call this function. Your YAML is deep-merged into the existing config (existing keys are preserved). Validates, creates .bak backups, then writes. After saving, tell user to restart. Structure: providers.ollama.models.aliases for model aliases, providers.ollama.models.default for default model, providers.ollama.model_options.<model>.think for per-model thinking, chat_clients.matrix/discord/telegram for bots, search_engines for SearXNG, voice for Wyoming STT/TTS. Read CONFIG_REFERENCE.md for full structure.",
+            "description": "Update the config — writing YAML in your response text does NOT save, you MUST call this. Deep-merged, validated, .bak backup; after saving tell the user to restart. Full structure: CONFIG_REFERENCE.md.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -735,11 +717,8 @@ def _tools_schema(
             "function": {
                 "name": "search_memory",
                 "description": (
-                    "Search past conversations and stored knowledge semantically. "
-                    "MANDATORY: You MUST call this tool BEFORE answering whenever the user asks about past conversations, "
-                    "previous topics, or anything they discussed before (e.g. 'remember when we talked about...', "
-                    "'did we discuss...', 'what was that thing about...'). NEVER guess or hallucinate past conversations — "
-                    "always search first. "
+                    "Semantic search over past conversations and stored knowledge. Call this BEFORE answering about "
+                    "past conversations/topics ('erinnerst du dich...', 'was war das mit...') — never guess them. "
                     f"Default wing: '{_mp_wing}'. Omit wing/room for broad search."
                 ),
                 "parameters": {
@@ -805,7 +784,7 @@ def _tools_schema(
             "type": "function",
             "function": {
                 "name": "read_email",
-                "description": f"Read emails from mailbox. Configured accounts: {_accs_desc}. Credentials loaded automatically. Use filter='UNSEEN' for new/unread emails (default). With mark_read=true (default), fetched emails are marked as read so they won't appear again on the next UNSEEN check — perfect for scheduled email monitoring.",
+                "description": f"Read emails from mailbox. Configured accounts: {_accs_desc}. Credentials loaded automatically. Default filter='UNSEEN'; fetched emails are marked read on the server unless mark_read=false.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -823,7 +802,7 @@ def _tools_schema(
         "type": "function",
         "function": {
             "name": "send_image",
-            "description": "Send an image file to the current chat (Matrix room, Discord channel or Telegram chat). Use after generating or downloading an image. The image is uploaded via the bot client (E2EE-capable). For Web-UI: returns the file path instead. IMPORTANT: When this tool succeeds, the user already sees the image — do NOT send an additional text confirmation. The image IS the response. Only reply with text if the tool fails.",
+            "description": "Send an image file to the current chat (Matrix/Discord/Telegram; Web-UI returns the path). Use after generating/downloading an image. When it succeeds the user ALREADY sees the image — do NOT add a text confirmation; only reply with text if it fails.",
             "parameters": {
                 "type": "object",
                 "properties": {

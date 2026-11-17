@@ -23,7 +23,7 @@ WebUI: `/rooms` → gear button next to "Verlassen" → detail row.
 |-------|-------|---------|
 | `context` | `agent` \| `group` | `agent` for ≤2 members, `group` for >2 |
 | `language` | `auto`, `de`, `en`, `fr`, `es`, `it`, `nl`, `pt` | `auto` |
-| `tools_allow` | subset of `GROUP_ALLOWED_TOOLS` | see Auto-Defaults below |
+| `tools_allow` | subset of `GROUP_ALLOWED_TOOLS` (+ optional `mcp_<server>` / full MCP tool names) | see Auto-Defaults below |
 | `workspace_subdir` | filesystem-safe name | derived from room/channel ID |
 | `auto_context_count` | 0–20 | 3 (0 = off) |
 | `auto_context_max_chars` | 20–500 | 200 |
@@ -110,8 +110,14 @@ NOT available in group mode (hard-blocked even if mistakenly added):
 - `debate` — subagent loop, owner only
 
 Filter happens in two layers:
-1. `get_tools_schema(config, allow=tools_allow)` — model sees only allowed tools.
+1. `get_tools_schema(config, group_allow=tools_allow)` — model sees only allowed tools.
 2. `_run_tool` hard-reject — even if model hallucinates a name.
+
+MCP tools are **off by default** in rooms and need two gates:
+1. Owner capability gate — `mcp_servers.<name>.expose_to_groups: true` (default `false`).
+2. Room whitelist — list the server (`mcp_homeassistant`) or the full tool name (`mcp_homeassistant_light__HassLightSet`) in `tools_allow`.
+
+Missing either one: the room never receives the MCP schemas **and** `_run_tool` refuses the call.
 
 ## Communication boundary — HARD RULE
 

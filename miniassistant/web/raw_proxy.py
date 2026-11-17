@@ -2,8 +2,12 @@
 Raw OpenAI Proxy Endpunkt – Direkte Weiterleitung an Provider ohne Agent-Context.
 
 Stellt /raw/v1/ bereit, der Requests unverändert an die konfigurierten Provider
-(llama-swap, OpenAI, DeepSeek, etc.) weiterleitet. Kein System-Prompt, kein Memory,
-kein Agent-Kontext – rein Proxy-Funktionalität.
+(llama-swap, OpenAI, DeepSeek, etc.) weiterleitet. Kein Agent-Kontext, keine
+Agent-Tools, kein exec – rein Proxy-Funktionalität.
+
+Ausnahme Raum-Persona: nennt ein Client den Raum (Header X-MA-Room oder 'room' im
+Body), wird der Persona-System-Prompt (AGENTS/SOUL/IDENTITY/USER, Memory, Sprache)
+vor die Nachrichten gesetzt — Werkzeug-Loop und Tool-Ausführung bleiben beim Client.
 
 Auth: Optional über raw_proxy.token (wenn konfiguriert), sonst ohne Auth.
 """
@@ -12,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from typing import Any
 
@@ -24,6 +29,76 @@ from miniassistant.config import load_config
 _log = logging.getLogger("miniassistant.raw_proxy")
 
 router = APIRouter(prefix="/raw/v1", tags=["Raw OpenAI Proxy"])
+
+
+# ---------------------------------------------------------------------------
+#  Raum-Persona (X-MA-Room): Persona vor die Messages, Rest bleibt Passthrough.
+#  Der Agent-LOOP (Host-Tools, exec) wird weiterhin nie benutzt — nur der
+#  Persona-Kontext kommt wie bei einem Matrix-Raum dazu.
+# ---------------------------------------------------------------------------
+
+_ROOM_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_USER_MAX = 64
+
+
+def _resolve_room(request: Request, body: dict[str, Any], raw_cfg: dict[str, Any]) -> str:
+    """Raumname: Header X-MA-Room, sonst 'room' im Body, sonst konfigurierter
+    Standardraum (raw_proxy.agent_context.room). Ungueltiger Name => kein Raum
+    (Passthrough bleibt erhalten, Request wird nicht hart abgelehnt)."""
+    room = (request.headers.get("X-MA-Room") or "").strip()
+    if not room:
+        body_room = body.get("room")
+        if isinstance(body_room, str):
+            room = body_room.strip()
+    if not room:
+        room = str((raw_cfg.get("agent_context") or {}).get("room") or "").strip()
+    if not room:
+        return ""
+    if not _ROOM_NAME_RE.match(room):
+        _log.warning("raw_proxy: ignoriere Raumname (ungueltig): %.80r", room)
+        return ""
+    return room
+
+
+def _resolve_user(request: Request) -> str:
+    """Spielername aus X-MA-User — nur fuer die Persona-Zeile 'Current User Session'."""
+    user = (request.headers.get("X-MA-User") or "").strip()
+    return re.sub(r"[^A-Za-z0-9._\- ]", "", user)[:_USER_MAX].strip()
+
+
+def _build_room_persona(config: dict[str, Any], room: str, user: str, model: str) -> str:
+    """Persona-System-Prompt fuer einen Minecraft-Raum (agent-Modus, ohne Host-Tools).
+    Legt den Raum bei Bedarf automatisch in chat_clients.minecraft.room_settings an."""
+    from miniassistant.agent_loader import build_system_prompt
+    from miniassistant.group_rooms import get_room_settings, ensure_minecraft_room_entry
+    ensure_minecraft_room_entry(config, room)
+    rs = get_room_settings(config, "minecraft", room)
+    ctx: dict[str, Any] = {"platform": "minecraft", "room_id": room, "raw_room": True}
+    if user:
+        ctx["user_id"] = user
+    lang = str(rs.get("language") or "auto").strip().lower()
+    if lang and lang != "auto":
+        ctx["language_override"] = lang
+    _cfg = {**config, "_chat_context": ctx}
+    return build_system_prompt(_cfg, None, current_model=model)
+
+
+def _inject_persona(body: dict[str, Any], persona: str) -> None:
+    """Persona vor die Messages setzen. Strikte Chat-Templates (z.B. qwen3.x unter
+    llama.cpp) verlangen genau EINE system-Nachricht an Index 0 — daher werden alle
+    vorhandenen system-Nachrichten des Clients zu einer merged (Persona zuerst)."""
+    msgs = body.get("messages")
+    if not isinstance(msgs, list):
+        msgs = []
+    system_parts: list[str] = [
+        m["content"] for m in msgs
+        if isinstance(m, dict) and m.get("role") == "system" and isinstance(m.get("content"), str)
+    ]
+    rest = [m for m in msgs
+            if not (isinstance(m, dict) and m.get("role") == "system" and isinstance(m.get("content"), str))]
+    merged = "\n\n".join([persona] + system_parts)
+    rest.insert(0, {"role": "system", "content": merged})
+    body["messages"] = rest
 
 
 def _record_usage(config: dict[str, Any], model: str, call_type: str, t0: float) -> None:
@@ -234,6 +309,35 @@ async def chat_completions(request: Request):
     
     # Body mit aufgelöstem Modellnamen kopieren
     body = {**body, "model": resolved_model}
+
+    # --- Raum-Persona (SPEC: X-MA-Room => Persona wie Matrix-Raum, aber Passthrough) ---
+    # Nur der Persona-System-Prompt kommt vor die Messages; tools/messages bleiben
+    # unverändert, der Agent-Loop mit Host-Tools läuft weiterhin nie.
+    room = _resolve_room(request, body, raw_cfg)
+    body.pop("room", None)  # Client-Erweiterung, nie an den Provider weiterreichen
+    _user = _resolve_user(request) if room else ""
+    if room:
+        # Beobachtendes Audit: mc_*-Werkzeuge laufen im Minecraft-Server, nie hier.
+        # Gate: server.log_agent_actions. Response-Seitig siehe Non-Streaming-Pfad.
+        try:
+            from miniassistant.agent_actions_log import log_raw_request
+            log_raw_request(config, room, _user, resolved_model, body.get("messages") or [])
+        except Exception:
+            _log.debug("raw_proxy: MC-Audit (Request) fehlgeschlagen", exc_info=True)
+    if room and (raw_cfg.get("agent_context") or {}).get("persona", True):
+        try:
+            from miniassistant.web.app import _chat_executor as _persona_exec
+            _loop = asyncio.get_event_loop()
+            persona = await _loop.run_in_executor(
+                _persona_exec,
+                lambda: _build_room_persona(config, room, _user, resolved_model),
+            )
+            if persona:
+                _inject_persona(body, persona)
+                _log.info("raw_proxy: Persona-Kontext fuer Raum %r injiziert (%d Zeichen)", room, len(persona))
+        except Exception as e:
+            # Persona darf nie Raw-Verkehr blockieren: ohne Persona weiterleiten.
+            _log.warning("raw_proxy: Persona fuer Raum %r fehlgeschlagen, Plain-Passthrough: %s", room, e)
     
     # Request an Provider weiterleiten
     _b = base_url.rstrip("/")
@@ -317,7 +421,14 @@ async def chat_completions(request: Request):
             )
             r.raise_for_status()
             _record_usage(config, resolved_model, "raw", _t0)
-            return JSONResponse(r.json())
+            _resp = r.json()
+            if room:
+                try:
+                    from miniassistant.agent_actions_log import log_raw_response
+                    log_raw_response(config, room, _user, resolved_model, _resp)
+                except Exception:
+                    _log.debug("raw_proxy: MC-Audit (Response) fehlgeschlagen", exc_info=True)
+            return JSONResponse(_resp)
 
     except httpx.HTTPStatusError as e:
         _log.error("Provider error: %s %s", e.response.status_code, e.response.text[:200])

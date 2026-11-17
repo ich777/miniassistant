@@ -1196,8 +1196,10 @@ async def config_form_page(request: Request):
             {{ n:"command", t:"text", l:"Kommando (lokal, z. B. pdfcraft-cli) oder leer für remote" }},
             {{ n:"args", t:"list_inline", l:"Argumente (lokal, z. B. [mcp, --root, /path])" }},
             {{ n:"url", t:"text", l:"Remote-URL (Streamable HTTP, z. B. https://mcp.example.com) oder leer für lokal" }},
+            {{ n:"bearer_token", t:"password", l:"Bearer-Token für Auth", secretFlag:"_bearer_token_set", revealPath:"mcp_servers.{{NAME}}.bearer_token", desc:"z. B. Home Assistant Long-Lived Access Token. Leer = unverändert. Auge: aktuellen Wert anzeigen. Weitere Header über 'headers' im Raw-YAML." }},
             {{ n:"enabled", t:"bool", l:"Aktiv" }},
             {{ n:"expose_to_agent", t:"bool", l:"Dem Assistenten als Tools zeigen (mit Context)" }},
+            {{ n:"expose_to_groups", t:"bool", l:"In Group-Räumen erlauben (Standard: aus – zusätzlich Raum-tools_allow nötig)" }},
             {{ n:"timeout", t:"int", l:"Timeout pro Aufruf (s)" }},
         ] }},
 
@@ -2638,6 +2640,13 @@ def _mask_config_for_form(cfg: dict[str, Any]) -> dict[str, Any]:
                 if isinstance(av, dict):
                     av["_password_set"] = _config_has_value(av.get("password"))
                     av["password"] = ""
+    # mcp_servers.*.bearer_token
+    mcps = out.get("mcp_servers") or {}
+    if isinstance(mcps, dict):
+        for _sn, sv in mcps.items():
+            if isinstance(sv, dict):
+                sv["_bearer_token_set"] = _config_has_value(sv.get("bearer_token"))
+                sv["bearer_token"] = ""
     return out
 
 
@@ -2706,6 +2715,17 @@ def _restore_config_secrets(new_cfg: dict[str, Any], original: dict[str, Any]) -
                     orig_av = orig_accs.get(an)
                     if isinstance(orig_av, dict) and _config_has_value(orig_av.get("password")):
                         av["password"] = orig_av["password"]
+    # mcp_servers.*.bearer_token
+    new_mcps = new_cfg.get("mcp_servers") or {}
+    orig_mcps = original.get("mcp_servers") or {}
+    if isinstance(new_mcps, dict) and isinstance(orig_mcps, dict):
+        for sn, sv in new_mcps.items():
+            if not isinstance(sv, dict):
+                continue
+            if not _config_has_value(sv.get("bearer_token")):
+                orig_sv = orig_mcps.get(sn)
+                if isinstance(orig_sv, dict) and _config_has_value(orig_sv.get("bearer_token")):
+                    sv["bearer_token"] = orig_sv["bearer_token"]
 
 
 @app.get("/api/config/form")
@@ -2732,6 +2752,8 @@ async def api_config_reveal(request: Request):
     elif len(parts) == 3 and parts[0] == "providers" and parts[2] == "api_key":
         allowed = True
     elif len(parts) == 4 and parts[0] == "email" and parts[1] == "accounts" and parts[3] == "password":
+        allowed = True
+    elif len(parts) == 3 and parts[0] == "mcp_servers" and parts[2] == "bearer_token":
         allowed = True
     if not allowed:
         raise HTTPException(status_code=400, detail="path not allowed")
@@ -2765,7 +2787,15 @@ def _deep_merge_form(original: dict, new: dict) -> dict:
     out = dict(original)
     for k, v in new.items():
         if k in _FORM_REPLACE_KEYS:
-            out[k] = v
+            if k == "mcp_servers" and isinstance(v, dict) and isinstance(out.get(k), dict):
+                # Entries entfernen muss wirken, aber unbekannte Sub-Keys (headers, …) erhalten
+                merged_entries = {}
+                for name, entry in v.items():
+                    base = out[k].get(name)
+                    merged_entries[name] = _deep_merge_form(base, entry) if isinstance(entry, dict) and isinstance(base, dict) else entry
+                out[k] = merged_entries
+            else:
+                out[k] = v
         elif isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = _deep_merge_form(out[k], v)
         else:
@@ -7372,12 +7402,14 @@ def _collect_rooms_and_channels(config: dict) -> dict:
     matrix_cfg = (config.get("chat_clients") or {}).get("matrix") or {}
     discord_cfg = (config.get("chat_clients") or {}).get("discord") or {}
     telegram_cfg = (config.get("chat_clients") or {}).get("telegram") or {}
+    minecraft_cfg = (config.get("chat_clients") or {}).get("minecraft") or {}
     room_modes = matrix_cfg.get("room_modes") or {}
     channel_modes = discord_cfg.get("channel_modes") or {}
     chat_modes = telegram_cfg.get("chat_modes") or {}
     room_settings = matrix_cfg.get("room_settings") or {}
     channel_settings = discord_cfg.get("channel_settings") or {}
     chat_settings = telegram_cfg.get("chat_settings") or {}
+    minecraft_settings = minecraft_cfg.get("room_settings") or {}
 
     def _settings_for(rs: dict, rid: str, members: int) -> dict:
         s = rs.get(rid) or {}
@@ -7464,6 +7496,12 @@ def _collect_rooms_and_channels(config: dict) -> dict:
         "matrix_rooms": matrix_rooms,
         "discord_channels": discord_channels,
         "telegram_chats": telegram_chats,
+        # Minecraft-Raeme (Raw-Proxy, Plugin): nur config-basiert, read-only in der UI.
+        "minecraft_rooms": [
+            {"id": rid, "name": rid, "settings": _settings_for(minecraft_settings, rid, 1)}
+            for rid in minecraft_settings
+            if isinstance(minecraft_settings.get(rid), dict)
+        ],
     }
 
 
@@ -7612,7 +7650,9 @@ async def api_rooms_settings_patch(request: Request):
         raw_tools = entry.get("tools_allow") or []
         if not isinstance(raw_tools, list):
             raw_tools = []
-        tools = sorted({str(t).strip() for t in raw_tools if isinstance(t, str)} & GROUP_ALLOWED_TOOLS)
+        _tset = {str(t).strip() for t in raw_tools if isinstance(t, str)}
+        # MCP-Tools (mcp_<server>_<tool>) stehen nicht in GROUP_ALLOWED_TOOLS — bei UI-Saves erhalten
+        tools = sorted((_tset & GROUP_ALLOWED_TOOLS) | {t for t in _tset if t.startswith("mcp_")})
         sub = str(entry.get("workspace_subdir") or "").strip()
         if sub:
             sub = sanitize_workspace_subdir(sub)
@@ -7675,9 +7715,9 @@ async def api_rooms_settings_patch(request: Request):
             out["model"] = mdl.strip()
         return out
 
-    counts = {"m": 0, "d": 0, "t": 0}
+    counts = {"m": 0, "d": 0, "t": 0, "mc": 0}
 
-    def _apply_one(cc: dict, client_key: str, store_key: str, payload_key: str) -> int:
+    def _apply_one(cc: dict, client_key: str, store_key: str, payload_key: str, norm_fn=None) -> int:
         section = cc.get(client_key)
         if not isinstance(section, dict):
             section = {}
@@ -7696,7 +7736,7 @@ async def api_rooms_settings_patch(request: Request):
                 if k in current:
                     current.pop(k, None); changed += 1
                 continue
-            normed = _norm_entry(v)
+            normed = (norm_fn or _norm_entry)(v)
             if normed is None:
                 continue
             if current.get(k) != normed:
@@ -7712,10 +7752,15 @@ async def api_rooms_settings_patch(request: Request):
         counts["m"] = _apply_one(cc, "matrix", "room_settings", "matrix")
         counts["d"] = _apply_one(cc, "discord", "channel_settings", "discord")
         counts["t"] = _apply_one(cc, "telegram", "chat_settings", "telegram")
+        # Minecraft-Raume (Raw-Proxy): nur context+language, Rest hat hier keine Bedeutung.
+        from miniassistant.group_rooms import normalize_minecraft_room_entry
+        counts["mc"] = _apply_one(cc, "minecraft", "room_settings", "minecraft",
+                                  normalize_minecraft_room_entry)
 
     from miniassistant.config import save_config_atomic
     save_config_atomic(_updater)
-    return JSONResponse({"ok": True, "matrix_changes": counts["m"], "discord_changes": counts["d"], "telegram_changes": counts["t"]})
+    return JSONResponse({"ok": True, "matrix_changes": counts["m"], "discord_changes": counts["d"],
+                         "telegram_changes": counts["t"], "minecraft_changes": counts["mc"]})
 
 
 @app.get("/rooms", response_class=HTMLResponse)
@@ -7778,6 +7823,29 @@ async def rooms_page(request: Request):
                 f'<label style="display:inline-flex;align-items:center;gap:0.3em;margin-right:0.9em;font-weight:normal;">'
                 f'<input type="checkbox" class="grp-tool" data-tool="{t}"{checked}> <code>{t}</code><span style="font-size:0.78em;color:var(--muted);">{" sandboxed" if t == "exec" else ""}</span></label>'
             )
+
+        def _tool_cb(val: str, checked: bool, disabled: bool, hint: str) -> str:
+            return (
+                f'<label style="display:inline-flex;align-items:center;gap:0.3em;margin-right:0.9em;font-weight:normal;">'
+                f'<input type="checkbox" class="grp-tool" data-tool="{_escape(val)}"{" checked" if checked else ""}{" disabled" if disabled else ""}> '
+                f'<code>{_escape(val)}</code><span style="font-size:0.78em;color:var(--muted);">{hint}</span></label>'
+            )
+
+        # MCP-Server pro Raum: Häkchen nur für vom Owner freigegebene Server
+        # (mcp_servers.<name>.expose_to_groups). Bereits gespeicherte mcp_*-Einträge werden
+        # checked+disabled gezeigt, sonst würde ein UI-Save sie still aus dem Raum löschen.
+        _mcp_cfg = {k: v for k, v in (config.get("mcp_servers") or {}).items() if isinstance(v, dict)}
+        for _sn in sorted(_mcp_cfg):
+            _val = f"mcp_{_sn}"
+            _stored = any(t == _val or str(t).startswith(_val + "_") for t in allow)
+            _gate = bool(_mcp_cfg[_sn].get("expose_to_groups", False))
+            if not _gate and not _stored:
+                continue
+            tool_checks += _tool_cb(_val, _stored, not _gate, "" if _gate else " (expose_to_groups aus)")
+        for _orphan in sorted(t for t in allow if str(t).startswith("mcp_") and not any(
+            str(t) == f"mcp_{sn}" or str(t).startswith(f"mcp_{sn}_") for sn in _mcp_cfg
+        )):
+            tool_checks += _tool_cb(str(_orphan), True, True, " (Server nicht konfiguriert)")
         hint = " <em>(Standardwerte — noch nicht explizit gespeichert)</em>" if is_def else ""
         # Modell-Allowlist-Checkboxen: konfigurierte Modelle + evtl. gespeicherte Einträge
         # die nicht (mehr) konfiguriert sind (nicht still verlieren beim nächsten Save).
@@ -7977,6 +8045,54 @@ async def rooms_page(request: Request):
             if not is_dm_t:
                 telegram_rows += _settings_row("telegram", c["id"], c.get("settings") or {}, colspan=5)
 
+    # Minecraft-Raume: entstehen automatisch beim ersten Plugin-Request (Raw-Proxy).
+    # Editierbar sind nur Kontext+Sprache — Host-Tools/Auto-Context/Sandbox gelten hier nicht.
+    minecraft_rows = ""
+    if not data["minecraft_rooms"]:
+        minecraft_rows = ('<tr><td colspan="5" style="text-align:center;color:var(--muted);font-style:italic;">'
+                          'Keine Minecraft-Räume — einer entsteht automatisch beim ersten /mini-Spruch des Plugins.</td></tr>')
+    else:
+        _mc_lang_choices = [("auto", "auto (Sprache des Inputs)"), ("de", "Deutsch"), ("en", "English"),
+                            ("fr", "Français"), ("es", "Español"), ("it", "Italiano"), ("nl", "Nederlands"), ("pt", "Português")]
+
+        def _mc_lang_opts(cur: str) -> str:
+            return "".join(
+                f'<option value="{v}"{" selected" if v == cur else ""}>{lbl}</option>'
+                for v, lbl in _mc_lang_choices
+            )
+        for r in data["minecraft_rooms"]:
+            s = r.get("settings") or {}
+            ctx_lbl = ("Group (slim)" if s.get("context") == "group"
+                       else "Agent (eigene Unterhaltung pro Spieler)")
+            mc_model = _escape(s.get("model") or "") or '<span style="color:var(--muted);">(Plugin-Modell)</span>'
+            def_hint = ' <span style="color:var(--muted);font-size:0.78em;">(Standardwerte)</span>' if s.get("is_default_settings") else ""
+            ctx_m = s.get("context") or "agent"
+            mc_ctx_opts = "".join(
+                f'<option value="{v}"{" selected" if v == ctx_m else ""}>{lbl}</option>'
+                for v, lbl in (("agent", "Agent (eigene Unterhaltung pro Spieler)"),
+                               ("group", "Group (Information — wirkt im Minecraft-Modus noch nicht)"))
+            )
+            minecraft_rows += (
+                f'<tr><td><strong>MC: {_escape(r["name"])}</strong></td>'
+                f'<td>{ctx_lbl}{def_hint}</td>'
+                f'<td>{_escape(s.get("language") or "auto")}</td>'
+                f'<td>{mc_model}</td>'
+                f'<td><button class="btn-adv" data-target-kind="minecraft" data-target-id="{_escape(r["id"])}" title="Sprache/Kontext fuer diesen Raum">⚙</button></td></tr>'
+            )
+            minecraft_rows += (
+                f'<tr class="grp-settings-row" data-kind="minecraft" data-id="{_escape(r["id"])}" style="display:none;background:rgba(0,0,0,0.02);">'
+                f'<td colspan="5" style="padding:0.7em 1em;">'
+                f'<div style="display:grid;grid-template-columns:200px 1fr;gap:0.5em 1em;align-items:center;font-size:0.9em;">'
+                f'<label>Kontext-Modus</label><select class="grp-ctx">{mc_ctx_opts}</select>'
+                f'<label>Sprache</label><select class="grp-lang">{_mc_lang_opts(s.get("language") or "auto")}</select>'
+                f'</div>'
+                f'<div style="margin-top:0.6em;font-size:0.82em;color:var(--muted);">'
+                f'Minecraft-Räume: Persona + die <code>mc_*</code>-Werkzeuge des Plugins; Host-Tools, Auto-Context '
+                f'und Sandbox haben hier keine Bedeutung. Das Modell bestimmt das Plugin (assistant.model).'
+                f'</div>'
+                f'</td></tr>'
+            )
+
     html = f"""
     <!DOCTYPE html><html><head><meta charset="utf-8"><title>Räume – MiniAssistant</title>
     <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -8064,6 +8180,17 @@ async def rooms_page(request: Request):
         </div>
       </div>
 
+      <h2 class="sect">Minecraft (Raw-Proxy)</h2>
+      <div class="card">
+        <table>
+          <thead><tr><th>Raum</th><th>Kontext</th><th>Sprache</th><th>Raum-Modell</th><th></th></tr></thead>
+          <tbody>{minecraft_rows}</tbody>
+        </table>
+        <div style="margin-top:0.6em;padding:0.5em 0.7em;background:var(--bg);border-radius:4px;font-size:0.82em;color:var(--muted);">
+          ℹ️ Minecraft-Räume nutzt das MiniAssistantMC-Plugin über den Raw-Proxy (Persona + eigene <code>mc_*</code>-Werkzeuge, keine Host-Tools). Jeder Spieler führt seine eigene Unterhaltung. Sprache/Kontext hier per ⚙ ändern; Tool-Aufrufe werden bei aktiviertem <code>server.log_agent_actions</code> im Log <code>agent_actions_minecraft/&lt;raum&gt;.log</code> mitgeschrieben.
+        </div>
+      </div>
+
       <div style="margin-top:1.2em;display:flex;gap:0.6em;align-items:center;flex-wrap:wrap;">
         <a href="/{tq}" class="btn btn-outline">Startseite</a>
         <button id="saveBtn" class="btn btn-primary" disabled>Speichern</button>
@@ -8113,7 +8240,7 @@ async def rooms_page(request: Request):
     }}
     // Dirty-State: zwei Buckets (modes + settings). Speichern-Button flusht beide.
     var _pending = {{matrix: {{}}, discord: {{}}, telegram: {{}}}};
-    var _settingsPending = {{matrix: {{}}, discord: {{}}, telegram: {{}}}};  // referenced in _flushSettings/_queueSettingsFromRow below
+    var _settingsPending = {{matrix: {{}}, discord: {{}}, telegram: {{}}, minecraft: {{}}}};  // referenced in _flushSettings/_queueSettingsFromRow below
     function _dirtyCount() {{
       return Object.keys(_pending.matrix).length + Object.keys(_pending.discord).length + Object.keys(_pending.telegram).length
            + Object.keys(_settingsPending.matrix).length + Object.keys(_settingsPending.discord).length + Object.keys(_settingsPending.telegram).length;
@@ -8229,13 +8356,14 @@ async def rooms_page(request: Request):
       if (Object.keys(_settingsPending.matrix).length) body.matrix = _settingsPending.matrix;
       if (Object.keys(_settingsPending.discord).length) body.discord = _settingsPending.discord;
       if (Object.keys(_settingsPending.telegram).length) body.telegram = _settingsPending.telegram;
-      if (!body.matrix && !body.discord && !body.telegram) return Promise.resolve({{ok: true, skipped: true}});
+      if (Object.keys(_settingsPending.minecraft).length) body.minecraft = _settingsPending.minecraft;
+      if (!body.matrix && !body.discord && !body.telegram && !body.minecraft) return Promise.resolve({{ok: true, skipped: true}});
       return fetch("/api/rooms/settings" + tq(), {{
         method: "PATCH",
         headers: {{ "Content-Type": "application/json" }},
         body: JSON.stringify(body),
       }}).then(function(r){{
-        if (r.ok) {{ _settingsPending = {{matrix: {{}}, discord: {{}}, telegram: {{}}}}; return {{ok: true}}; }}
+        if (r.ok) {{ _settingsPending = {{matrix: {{}}, discord: {{}}, telegram: {{}}, minecraft: {{}}}}; return {{ok: true}}; }}
         return r.json().then(function(d){{ throw new Error(d.detail || "Fehler beim Speichern (settings)"); }});
       }});
     }}

@@ -366,3 +366,81 @@ def log_subagent_result(config: dict[str, Any], model: str, result: str, thinkin
     res = result if len(result) <= 2000 else result[:2000] + "…"
     lines.append(f"[{_ts()}] SUBAGENT_RESULT  model={model}\n  result: {res}\n")
     _write_all(paths, "".join(lines))
+
+
+# ---------------------------------------------------------------------------
+#  Raw-Proxy-Raeume (Minecraft-Plugin): beobachtete, NICHT ausgefuehrte Aktionen.
+#  Die mc_*-Werkzeuge laufen im Minecraft-Server; der Proxy sieht Requests und
+#  Responses nur. Geloggt wird analog zum Group-Mode: zentraler Audit-Stream +
+#  eigene Datei pro Raum. Gate wie im Agent-Modus: server.log_agent_actions.
+# ---------------------------------------------------------------------------
+
+
+def _raw_room_paths(config: dict[str, Any], room: str) -> list[Path]:
+    srv = config.get("server") or {}
+    global _rot_settings
+    try:
+        _rot_settings = (int(srv.get("log_rotate_mb", 20) or 0), int(srv.get("log_rotate_keep", 3) or 0))
+    except (TypeError, ValueError):
+        pass
+    if not srv.get("log_agent_actions"):
+        return []
+    config_dir = config.get("_config_dir") or ""
+    if not config_dir:
+        from miniassistant.config import get_config_dir
+        config_dir = get_config_dir()
+    log_dir = Path(config_dir) / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    paths = [log_dir / "agent_actions.log"]
+    from miniassistant.group_rooms import sanitize_workspace_subdir
+    mc_dir = log_dir / "agent_actions_minecraft"
+    mc_dir.mkdir(parents=True, exist_ok=True)
+    paths.append(mc_dir / f"{sanitize_workspace_subdir(room)}.log")
+    return paths
+
+
+def _trunc(text: str, limit: int = 500) -> str:
+    t = (text or "").strip().replace("\n", " ")
+    return (t[:limit] + "…") if len(t) > limit else t
+
+
+def log_raw_request(config: dict[str, Any], room: str, user: str, model: str,
+                    messages: list[dict[str, Any]]) -> None:
+    """Request-Seite eines Raw-Raums: aktuelle Nutzertexte + Tool-Ergebnisse
+    der Vorbereche (role:'tool'). System-Persona wird nicht mitgeloggt."""
+    paths = _raw_room_paths(config, room)
+    if not paths:
+        return
+    lines = [f"\n---\n", f"[{_ts()}] MC_ROOM room={room!r} user={user!r} model={model} msgs={len(messages)}\n"]
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        content = m.get("content")
+        if role == "user" and isinstance(content, str) and content.strip():
+            lines.append(f"User: {_trunc(content)}\n")
+        elif role == "tool" and isinstance(content, str):
+            lines.append(f"Tool-Ergebnis ({m.get('tool_call_id', '?')}): {_trunc(content)}\n")
+    _write_all(paths, "".join(lines))
+
+
+def log_raw_response(config: dict[str, Any], room: str, user: str, model: str,
+                     response_json: dict[str, Any]) -> None:
+    """Response-Seite: tool_calls (ausgefuehrt vom Client, nicht vom Host) + finale Antwort."""
+    paths = _raw_room_paths(config, room)
+    if not paths:
+        return
+    lines: list[str] = []
+    try:
+        for ch in (response_json or {}).get("choices") or []:
+            msg = ch.get("message") or {}
+            for tc in msg.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                lines.append(f"[{_ts()}] MC_TOOL_CALL  {fn.get('name', '?')}  args: {_trunc(str(fn.get('arguments', '')))}\n")
+            content = msg.get("content")
+            if isinstance(content, str) and content.strip():
+                lines.append(f"[{_ts()}] MC_ANSWER  {_trunc(content)}\n")
+    except Exception:
+        return
+    if lines:
+        _write_all(paths, "".join(lines))

@@ -568,14 +568,20 @@ def _normalize_webhooks_cfg(raw: Any) -> dict[str, Any] | bool:
 
 
 def _normalize_chat_clients(data: dict[str, Any]) -> dict[str, Any]:
-    """Normalisiert chat_clients."""
+    """Normalisiert chat_clients. minecraft = Raw-Proxy-Raeume (Plugin), nur
+    room_settings-Dict — wird unverändert durchgereicht, damit Einträge
+    (Persona/Sprache) nicht beim Normalisieren verloren gehen."""
     cc = data.get("chat_clients") or {}
     if not isinstance(cc, dict):
         cc = {}
+    mc = cc.get("minecraft")
+    if not isinstance(mc, dict):
+        mc = {}
     return {
         "matrix": _normalize_matrix(cc.get("matrix")),
         "discord": _normalize_discord(cc.get("discord")),
         "telegram": _normalize_telegram(cc.get("telegram")),
+        "minecraft": mc,
     }
 
 
@@ -739,6 +745,9 @@ def _merge_with_defaults(data: dict[str, Any]) -> dict[str, Any]:
             "allowed_models": list((data.get("raw_proxy") or {}).get("allowed_models") or []),
             # Slot-Cache am /raw/v1 default OFF (User-controlled prompts → wenig stabiler Prefix)
             "slot_cache": bool((data.get("raw_proxy") or {}).get("slot_cache", False)),
+            # Raum-Persona im Roh-Modus: persona=false schaltet das Spritzen ab,
+            # room= konfigurierbarer Standardraum wenn der Client keinen nennt.
+            "agent_context": dict((data.get("raw_proxy") or {}).get("agent_context") or {}),
         },
         "slot_cache": {
             "enabled": bool((data.get("slot_cache") or {}).get("enabled", False)),
