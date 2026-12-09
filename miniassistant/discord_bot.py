@@ -484,6 +484,44 @@ def _get_chat_response(
     return ""
 
 
+def _inj_try_admit(
+    config: dict[str, Any],
+    channel_id: str,
+    sender: str,
+    owner: str,
+    display: str,
+    body: str,
+    images: list[dict[str, Any]] | None = None,
+) -> str | None:
+    """Midtask-Injection-Versuch (OpenCode-Steering) wenn der Bot beschaeftigt ist.
+    Group-Mode-Kanal: Auftraggeber -> steer, andere Nutzer -> queue. Gibt ACK-Text
+    zurueck ('' = stumm uebernommen), None wenn abgelehnt (deaktiviert, Slashes-Befehl, leer, Queue voll)."""
+    from miniassistant.group_rooms import get_room_settings as _grs_i
+    from miniassistant.injection import admit as _admit_i, key_for_chat
+    _rs_i = _grs_i(config, "discord", channel_id)
+    _grp_i = (str(_rs_i.get("context") or "").lower() == "group")
+    if not bool(_rs_i.get("mid_task_inject", config.get("mid_task_inject", True))):
+        return None
+    _body_i = (body or "").strip()
+    # /queue-Praefix (OpenCode-Ctrl+X-Analogon): explizit nach der aktuellen Aufgabe einreihen
+    import re as _re_i
+    _force_q = bool(_re_i.match(r"^[:/]?(queue|einreihen|spaeter)\s+", _body_i, _re_i.IGNORECASE))
+    if _force_q:
+        _body_i = _re_i.sub(r"^[:/]?(queue|einreihen|spaeter)\s+", "", _body_i, count=1).strip()
+    if not _body_i or _body_i[:1] in ("/", ":"):
+        return None
+    # Auftraggeber des laufenden Tasks darf direkt steeren, andere Nutzer queue-n
+    # (gilt auch im Agent-Mode — fremde Nachrichten gehören nicht mitten in fremde Sessions)
+    _mode_i = "queue" if (_force_q or (owner and owner != sender)) else "steer"
+    _ctx_i = {"user_id": sender, "channel_id": channel_id, "group_mode": _grp_i}
+    if not key_for_chat(_ctx_i):
+        return None
+    if not _admit_i(_ctx_i, _body_i, mode=_mode_i, images=images, sender=display or sender, uid=sender):
+        return None
+    # steer wird kommentarlos uebernommen (der Task antwortet ohnehin), nur queue gibt einen Hinweis
+    return "" if _mode_i == "steer" else "📬 Eingereiht — ich verarbeite sie, sobald die aktuelle Aufgabe fertig ist."
+
+
 async def run_discord_bot(config: dict[str, Any]) -> None:
     """
     Läuft als asyncio-Task: verbindet mit Discord, bei Nachricht Auth-Code oder KI.
@@ -538,6 +576,8 @@ async def run_discord_bot(config: dict[str, Any]) -> None:
 
     # Per-Sender Busy-Guard: zwei parallele Runs auf derselben Session korrumpieren die History
     _busy_users: set[str] = set()
+    # Auftraggeber des laufenden Tasks pro Kanal — fuer Injection-Modus in Group-Mode-Kanälen
+    _run_owner: dict[str, str] = {}
 
     # Discord-Client mit Intents
     intents = discord.Intents.default()
@@ -751,7 +791,11 @@ async def run_discord_bot(config: dict[str, Any]) -> None:
             logger.info("Discord Audio: Transkript von %s: %s", sender_id, transcript[:80])
             # Typing über gesamten Flow: Agent → TTS → Upload (sonst „still" während TTS-Synthese)
             if sender_id in _busy_users:
-                await message.reply("⏳ Ich arbeite noch an deiner vorherigen Anfrage — einen Moment bitte.")
+                _ack_vd = _inj_try_admit(config, str(message.channel.id), sender_id, _run_owner.get(str(message.channel.id), ""), getattr(message.author, "display_name", "") or sender_id, f"[Voice] {transcript}")
+                if _ack_vd is None:
+                    await message.reply("⏳ Ich arbeite noch an deiner vorherigen Anfrage — einen Moment bitte.")
+                elif _ack_vd:
+                    await message.reply(_ack_vd)
                 return
             async with message.channel.typing():
                 _busy_users.add(sender_id)
@@ -837,42 +881,86 @@ async def run_discord_bot(config: dict[str, Any]) -> None:
                 body = f"{doc_text}\n\n{body}".strip() if body else f"{doc_text}\n\nBitte uebersetze oder fasse das Dokument zusammen."
 
         # Typing-Indicator + KI-Antwort (per-Sender Busy-Guard wie Matrix)
+        _cid_d = str(message.channel.id)
         if sender_id in _busy_users:
+            # Midtask-Injection statt Verwerfen: in die laufende Aufgabe einreihen
+            _ack_d = _inj_try_admit(config, _cid_d, sender_id, _run_owner.get(_cid_d, ""), getattr(message.author, "display_name", "") or sender_id, body, images=images_param)
+            if _ack_d is not None:
+                logger.info("Discord: %s busy — Nachricht nach %s injiziert", sender_id, _cid_d)
+                if _ack_d:
+                    await message.reply(_ack_d)
+                return
             await message.reply("⏳ Ich arbeite noch an deiner vorherigen Anfrage — einen Moment bitte.")
             return
-        async with message.channel.typing():
-            _busy_users.add(sender_id)
-            try:
+        _busy_users.add(sender_id)
+        _run_owner[_cid_d] = sender_id
+        try:
+            async with message.channel.typing():
                 # Gruppen-Default nur bei >2 Membern (wie Matrix) — 2er-Guild-Channel bleibt Agent-Kontext
                 _mems = getattr(message.channel, "members", None)
                 _grp = (not is_dm) and (len(_mems) > 2 if _mems else True)
-                reply = await asyncio.get_event_loop().run_in_executor(
-                    None,
-                    lambda s=sender_id, b=body, imgs=images_param, cid=str(message.channel.id), grp=_grp: _get_chat_response(config, s, b, discord_sessions, images=imgs, channel_id=cid, is_group=grp),
-                )
-            except Exception as e:
-                logger.exception("Discord KI-Antwort fehlgeschlagen: %s", e)
-                reply = f"Fehler bei der Verarbeitung: {e}"
-            finally:
-                _busy_users.discard(sender_id)
+                try:
+                    reply = await asyncio.get_event_loop().run_in_executor(
+                        None,
+                        lambda s=sender_id, b=body, imgs=images_param, cid=str(message.channel.id), grp=_grp: _get_chat_response(config, s, b, discord_sessions, images=imgs, channel_id=cid, is_group=grp),
+                    )
+                except Exception as e:
+                    logger.exception("Discord KI-Antwort fehlgeschlagen: %s", e)
+                    reply = f"Fehler bei der Verarbeitung: {e}"
 
-        if not reply:
-            return
-        from miniassistant.scheduler import _SILENT_SENTINELS
-        if reply.strip() in _SILENT_SENTINELS:
-            logger.info("Discord: Antwort ist Silent-Sentinel (%s) — kein Send", reply.strip())
-            return
-        # Discord hat ein 2000-Zeichen-Limit pro Nachricht
-        if len(reply) <= 2000:
-            await message.reply(reply)
-        else:
-            # In Chunks aufteilen
-            chunks = _split_message(reply, 2000)
-            for i, chunk in enumerate(chunks):
-                if i == 0:
-                    await message.reply(chunk)
-                else:
-                    await message.channel.send(chunk)
+            from miniassistant.scheduler import _SILENT_SENTINELS
+
+            async def _send_chunked(_txt: str) -> None:
+                """Antwort senden — Discord-2000-Zeichen-Limit via Chunking beachten."""
+                if not _txt:
+                    return
+                if _txt.strip() in _SILENT_SENTINELS:
+                    logger.info("Discord: Antwort ist Silent-Sentinel (%s) — kein Send", _txt.strip())
+                    return
+                if len(_txt) <= 2000:
+                    await message.reply(_txt)
+                    return
+                chunks = _split_message(_txt, 2000)
+                for i, chunk in enumerate(chunks):
+                    if i == 0:
+                        await message.reply(chunk)
+                    else:
+                        await message.channel.send(chunk)
+
+            await _send_chunked(reply or "")
+            # Idle-Drain (OpenCode-Pattern): Inject-Queue nach Task-Abschluss abarbeiten
+            # — faengt Nachrichten, die nach der letzten Runde oder nach /stop eintrafen.
+            from miniassistant.group_rooms import get_room_settings as _grs_d2
+            from miniassistant.injection import drain_for_chat as _inj_dr_d, format_entry as _inj_fmt_d
+            while True:
+                _rs_d2 = _grs_d2(config, "discord", _cid_d)
+                if not bool(_rs_d2.get("mid_task_inject", config.get("mid_task_inject", True))):
+                    break
+                _grp_d2 = (str(_rs_d2.get("context") or "").lower() == "group")
+                _ctx_d2 = {"user_id": sender_id, "channel_id": _cid_d, "group_mode": _grp_d2}
+                _ents_d2 = _inj_dr_d(_ctx_d2, include_queue=True)
+                if not _ents_d2:
+                    break
+                _txt_d2 = "\n\n".join(_inj_fmt_d(_ctx_d2, _e) for _e in _ents_d2)
+                _uid_d2 = _ents_d2[0].get("uid") or sender_id
+                _imgs_d2 = None
+                for _e in _ents_d2:
+                    if _e.get("images"):
+                        _imgs_d2 = (_imgs_d2 or []) + _e["images"]
+                logger.info("Discord: Injection-Followup — %d Eintrag/Eintraege von %s in %s", len(_ents_d2), _uid_d2, _cid_d)
+                try:
+                    async with message.channel.typing():
+                        _resp_d2 = await asyncio.get_event_loop().run_in_executor(
+                            None,
+                            lambda u=_uid_d2, t=_txt_d2, im=_imgs_d2, grp=_grp: _get_chat_response(config, u, t, discord_sessions, images=im, channel_id=_cid_d, is_group=grp),
+                        )
+                except Exception as e:
+                    logger.exception("Discord: Injection-Followup fehlgeschlagen: %s", e)
+                    break
+                await _send_chunked(_resp_d2 or "")
+        finally:
+            _run_owner.pop(_cid_d, None)
+            _busy_users.discard(sender_id)
 
     logger.info("Discord-Bot startet (Token: %s…)", bot_token[:8] if len(bot_token) > 8 else "***")
     try:

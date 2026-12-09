@@ -484,6 +484,44 @@ def _get_chat_response(
 # Bot-Loop
 # ---------------------------------------------------------------------------
 
+def _inj_try_admit(
+    config: dict[str, Any],
+    chat_id: str,
+    sender: str,
+    owner: str,
+    display: str,
+    body: str,
+    images: list[dict[str, Any]] | None = None,
+) -> str | None:
+    """Midtask-Injection-Versuch (OpenCode-Steering) wenn der Bot beschaeftigt ist.
+    Group-Raum: Auftraggeber -> steer, andere Nutzer -> queue. Gibt ACK-Text zurueck
+    ('' = stumm uebernommen), None wenn abgelehnt (deaktiviert, Slashes-Befehl, leer, Queue voll)."""
+    from miniassistant.group_rooms import get_room_settings as _grs_i
+    from miniassistant.injection import admit as _admit_i, key_for_chat
+    _rs_i = _grs_i(config, "telegram", chat_id)
+    _grp_i = (str(_rs_i.get("context") or "").lower() == "group")
+    if not bool(_rs_i.get("mid_task_inject", config.get("mid_task_inject", True))):
+        return None
+    _body_i = (body or "").strip()
+    # /queue-Praefix (OpenCode-Ctrl+X-Analogon): explizit nach der aktuellen Aufgabe einreihen
+    import re as _re_i
+    _force_q = bool(_re_i.match(r"^[:/]?(queue|einreihen|spaeter)\s+", _body_i, _re_i.IGNORECASE))
+    if _force_q:
+        _body_i = _re_i.sub(r"^[:/]?(queue|einreihen|spaeter)\s+", "", _body_i, count=1).strip()
+    if not _body_i or _body_i[:1] in ("/", ":"):
+        return None
+    # Auftraggeber des laufenden Tasks darf direkt steeren, andere Nutzer queue-n
+    # (gilt auch im Agent-Mode — fremde Nachrichten gehören nicht mitten in fremde Sessions)
+    _mode_i = "queue" if (_force_q or (owner and owner != sender)) else "steer"
+    _ctx_i = {"user_id": sender, "channel_id": chat_id, "group_mode": _grp_i}
+    if not key_for_chat(_ctx_i):
+        return None
+    if not _admit_i(_ctx_i, _body_i, mode=_mode_i, images=images, sender=display or sender, uid=sender):
+        return None
+    # steer wird kommentarlos uebernommen (der Task antwortet ohnehin), nur queue gibt einen Hinweis
+    return "" if _mode_i == "steer" else "📬 Eingereiht — ich verarbeite sie, sobald die aktuelle Aufgabe fertig ist."
+
+
 async def run_telegram_bot(config: dict[str, Any]) -> None:
     """Läuft als asyncio-Task: Long-Polling getUpdates, bei Nachricht Auth-Code oder KI."""
     global _api_base, _bot_id, _bot_username
@@ -529,6 +567,8 @@ async def run_telegram_bot(config: dict[str, Any]) -> None:
     # Per-Sender Busy-Guard: Updates laufen als parallele Tasks — zwei gleichzeitige
     # Runs auf derselben Session korrumpieren die History.
     _busy_users: set[str] = set()
+    # Auftraggeber des laufenden Tasks pro Chat — fuer Injection-Modus in Group-Raumen
+    _run_owner: dict[str, str] = {}
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(65, connect=15)) as client:
 
@@ -784,7 +824,11 @@ async def run_telegram_bot(config: dict[str, Any]) -> None:
                     return
                 logger.info("Telegram Audio: Transkript von %s: %s", sender_id, transcript[:80])
                 if sender_id in _busy_users:
-                    await _send(chat_id, "⏳ Ich arbeite noch an deiner vorherigen Anfrage — einen Moment bitte.", reply_to=msg.get("message_id"))
+                    _ack_v = _inj_try_admit(config, str(chat_id), sender_id, _run_owner.get(str(chat_id), ""), display or sender_id, f"[Voice] {transcript}")
+                    if _ack_v is None:
+                        await _send(chat_id, "⏳ Ich arbeite noch an deiner vorherigen Anfrage — einen Moment bitte.", reply_to=msg.get("message_id"))
+                    elif _ack_v:
+                        await _send(chat_id, _ack_v, reply_to=msg.get("message_id"))
                     return
                 _busy_users.add(sender_id)
                 stop_typing = asyncio.Event()
@@ -883,32 +927,72 @@ async def run_telegram_bot(config: dict[str, Any]) -> None:
             images_param = msg_images if msg_images else None
 
             if sender_id in _busy_users:
+                # Midtask-Injection statt Verwerfen: in die laufende Aufgabe einreihen
+                _ack_t = _inj_try_admit(config, str(chat_id), sender_id, _run_owner.get(str(chat_id), ""), display or sender_id, body, images=images_param)
+                if _ack_t is not None:
+                    logger.info("Telegram: %s busy — Nachricht nach %s injiziert", sender_id, chat_id)
+                    if _ack_t:
+                        await _send(chat_id, _ack_t, reply_to=msg.get("message_id"))
+                    return
                 await _send(chat_id, "⏳ Ich arbeite noch an deiner vorherigen Anfrage — einen Moment bitte.", reply_to=msg.get("message_id"))
                 return
             _busy_users.add(sender_id)
+            _run_owner[str(chat_id)] = sender_id
             stop_typing = asyncio.Event()
             typing_task = asyncio.create_task(_keep_typing(chat_id, stop_typing))
             try:
-                reply = await loop.run_in_executor(
-                    None,
-                    lambda s=sender_id, b=body, imgs=images_param: _get_chat_response(
-                        config, s, b, tg_sessions, images=imgs, chat_id=chat_id, is_group=is_group, user_display=display),
-                )
-            except Exception as e:
-                logger.exception("Telegram KI-Antwort fehlgeschlagen: %s", e)
-                reply = f"Fehler bei der Verarbeitung: {e}"
+                from miniassistant.scheduler import _SILENT_SENTINELS as _ss_t
+                try:
+                    reply = await loop.run_in_executor(
+                        None,
+                        lambda s=sender_id, b=body, imgs=images_param: _get_chat_response(
+                            config, s, b, tg_sessions, images=imgs, chat_id=chat_id, is_group=is_group, user_display=display),
+                    )
+                except Exception as e:
+                    logger.exception("Telegram KI-Antwort fehlgeschlagen: %s", e)
+                    reply = f"Fehler bei der Verarbeitung: {e}"
+                finally:
+                    stop_typing.set()
+                    await typing_task
+                if reply:
+                    if reply.strip() in _ss_t:
+                        logger.info("Telegram: Antwort ist Silent-Sentinel (%s) — kein Send", reply.strip())
+                    else:
+                        await _send(chat_id, reply, reply_to=msg.get("message_id") if not is_dm else None)
+                # Idle-Drain (OpenCode-Pattern): Inject-Queue nach Task-Abschluss abarbeiten
+                # — faengt Nachrichten, die nach der letzten Runde oder nach /stop eintrafen.
+                from miniassistant.group_rooms import get_room_settings as _grs_t
+                from miniassistant.injection import drain_for_chat as _inj_dr_t, format_entry as _inj_fmt_t
+                while True:
+                    _rs_t = _grs_t(config, "telegram", chat_id)
+                    if not bool(_rs_t.get("mid_task_inject", config.get("mid_task_inject", True))):
+                        break
+                    _grp_t = (str(_rs_t.get("context") or "").lower() == "group")
+                    _ctx_t = {"user_id": sender_id, "channel_id": chat_id, "group_mode": _grp_t}
+                    _ents_t = _inj_dr_t(_ctx_t, include_queue=True)
+                    if not _ents_t:
+                        break
+                    _txt_t = "\n\n".join(_inj_fmt_t(_ctx_t, _e) for _e in _ents_t)
+                    _uid_t = _ents_t[0].get("uid") or sender_id
+                    _imgs_t = None
+                    for _e in _ents_t:
+                        if _e.get("images"):
+                            _imgs_t = (_imgs_t or []) + _e["images"]
+                    logger.info("Telegram: Injection-Followup — %d Eintrag/Eintraege von %s in %s", len(_ents_t), _uid_t, chat_id)
+                    try:
+                        _resp_t = await loop.run_in_executor(
+                            None,
+                            lambda u=_uid_t, t=_txt_t, im=_imgs_t: _get_chat_response(
+                                config, u, t, tg_sessions, images=im, chat_id=chat_id, is_group=is_group, user_display=display),
+                        )
+                    except Exception as e:
+                        logger.exception("Telegram: Injection-Followup fehlgeschlagen: %s", e)
+                        break
+                    if _resp_t and _resp_t.strip() not in _ss_t:
+                        await _send(chat_id, _resp_t, reply_to=msg.get("message_id") if not is_dm else None)
             finally:
+                _run_owner.pop(str(chat_id), None)
                 _busy_users.discard(sender_id)
-                stop_typing.set()
-                await typing_task
-
-            if not reply:
-                return
-            from miniassistant.scheduler import _SILENT_SENTINELS
-            if reply.strip() in _SILENT_SENTINELS:
-                logger.info("Telegram: Antwort ist Silent-Sentinel (%s) — kein Send", reply.strip())
-                return
-            await _send(chat_id, reply, reply_to=msg.get("message_id") if not is_dm else None)
 
         # my_chat_member Updates: Bot zu Gruppe hinzugefügt/entfernt (zuverlässiger als new_chat_members)
         async def _handle_my_chat_member(upd: dict[str, Any]) -> None:

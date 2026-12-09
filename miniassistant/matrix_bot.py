@@ -967,6 +967,58 @@ def _get_chat_response(
     return ""
 
 
+def _inj_try_admit(
+    config: dict[str, Any],
+    room_id: str,
+    member_count: int,
+    sender: str,
+    owner: str,
+    display: str,
+    body: str,
+    images: list[dict[str, Any]] | None = None,
+) -> str | None:
+    """Midtask-Injection-Versuch (OpenCode-Steering) wenn der Bot beschaeftigt ist.
+    Group-Mode-Raum: Auftraggeber -> steer (sofort in die Aufgabe), andere Nutzer ->
+    queue (nach der aktuellen Aufgabe). Gibt ACK-Text zurueck ('' = stumm uebernommen),
+    None wenn abgelehnt (deaktiviert, Slashes-Befehl, leer, Queue voll)."""
+    import re as _re_i
+    from miniassistant.group_rooms import get_room_settings as _grs_i
+    from miniassistant.injection import admit as _admit_i, key_for_chat
+    _rs_i = _grs_i(config, "matrix", room_id)
+    # group_mode muss die Chat-Context-Erkennung des laufenden Runs exakt treffen
+    # (expliziter room_settings.context hat Vorrang, Member-Zahl nur als Fallback)
+    _cm_i = (str(_rs_i.get("context") or "").strip().lower())
+    _grp_i = (_cm_i == "group") if _cm_i in ("group", "agent") else (member_count > 2)
+    if not bool(_rs_i.get("mid_task_inject", config.get("mid_task_inject", True))):
+        return None
+    # Matrix-Edit-Marker + Bot-Mention-Prefix abstrippen, damit der Text sauber injiziert wird
+    _body_i = _re_i.sub(r"^\*\s+", "", (body or "").strip(), count=1)
+    try:
+        from miniassistant.chat_loop import _bot_self_names
+        _bn_i = [n for n in _bot_self_names(config) if n]
+        if _bn_i:
+            _pat_i = "|".join(_re_i.escape(n) for n in sorted(_bn_i, key=len, reverse=True))
+            _body_i = _re_i.sub(rf"^[@]?({_pat_i})\s*[:,]?\s+", "", _body_i, count=1, flags=_re_i.IGNORECASE).strip()
+    except Exception:
+        pass
+    # /queue-Praefix (OpenCode-Ctrl+X-Analogon): explizit nach der aktuellen Aufgabe einreihen
+    _force_q = bool(_re_i.match(r"^[:/]?(queue|einreihen|spaeter)\s+", _body_i, _re_i.IGNORECASE))
+    if _force_q:
+        _body_i = _re_i.sub(r"^[:/]?(queue|einreihen|spaeter)\s+", "", _body_i, count=1).strip()
+    if not _body_i or _body_i[:1] in ("/", ":"):
+        return None
+    # Auftraggeber des laufenden Tasks darf direkt steeren, andere Nutzer queue-n
+    # (gilt auch im Agent-Mode — fremde Nachrichten gehören nicht mitten in fremde Sessions)
+    _mode_i = "queue" if (_force_q or (owner and owner != sender)) else "steer"
+    _ctx_i = {"user_id": sender, "room_id": room_id, "group_mode": _grp_i}
+    if not key_for_chat(_ctx_i):
+        return None
+    if not _admit_i(_ctx_i, _body_i, mode=_mode_i, images=images, sender=display or sender, uid=sender):
+        return None
+    # steer wird kommentarlos uebernommen (der Task antwortet ohnehin), nur queue gibt einen Hinweis
+    return "" if _mode_i == "steer" else "📬 Eingereiht — ich verarbeite sie, sobald die aktuelle Aufgabe fertig ist."
+
+
 async def run_matrix_bot(config: dict[str, Any]) -> None:
     """
     Läuft als asyncio-Task: verbindet mit Matrix, sync-Loop, bei Nachricht Auth-Code oder KI.
@@ -1107,6 +1159,9 @@ async def run_matrix_bot(config: dict[str, Any]) -> None:
     # Wird nur im asyncio-Loop-Thread gemutiert (in on_message vor/nach Executor),
     # daher kein Lock nötig.
     _busy_users: set[str] = set()
+    # Wer hat den laufenden Task pro Raum gestartet — fuer Injection-Modus in
+    # Group-Mode-Raumen (Auftraggeber = steer, andere Nutzer = queue).
+    _run_owner: dict[str, str] = {}
 
     async def _send_room_message(cl: Any, room_id: str, body: str) -> None:
         """Sendet eine Textnachricht im Raum. Mit mistune: m.text + org.matrix.custom.html (formatted_body).
@@ -1584,8 +1639,12 @@ async def run_matrix_bot(config: dict[str, Any]) -> None:
         _mc_v = len(getattr(_room_obj_v, "users", {}) or {}) if _room_obj_v else 0
         # Same per-sender busy guard as the text path — two parallel runs on one session corrupt history
         if sender in _busy_users:
+            _ack_v = _inj_try_admit(config, room_id, _mc_v, sender, _run_owner.get(room_id, ""), sender, f"[Voice] {transcript}")
             await _stop_typing()
-            await _send_room_message(client, room_id, "⏳ Ich arbeite noch an deiner vorherigen Anfrage — einen Moment bitte.")
+            if _ack_v is None:
+                await _send_room_message(client, room_id, "⏳ Ich arbeite noch an deiner vorherigen Anfrage — einen Moment bitte.")
+            elif _ack_v:
+                await _send_room_message(client, room_id, _ack_v)
             return
         _busy_users.add(sender)
         try:
@@ -1820,6 +1879,7 @@ async def run_matrix_bot(config: dict[str, Any]) -> None:
             if inviter and is_authorized("matrix", inviter, config_dir):
                 room_trusted = True
                 logger.debug("Matrix: Raum %s trusted via Inviter %s — Zugriff für %s", room_id, inviter, sender)
+        _busy_held = False  # True sobald der Run-Block inkl. Idle-Drain durchgelaufen ist
         if not sender_authed and not room_trusted:
             code = get_or_generate_code("matrix", sender, config_dir)
             logger.info("Matrix: Auth-Code an %s gesendet (Code redacted)", sender)
@@ -1828,11 +1888,20 @@ async def run_matrix_bot(config: dict[str, Any]) -> None:
                 f"Gib in der Web-UI ein: `/auth matrix {code}`"
             )
         elif sender in _busy_users:
-            logger.info("Matrix: %s ist busy — neue Nachricht in %s verworfen", sender, room_id)
-            reply = (
-                "MiniAssistant ist noch beschäftigt — bitte versuche es gleich nochmal "
-                "oder sende `/abort` bzw. `/abbruch` zum Abbrechen."
-            )
+            # Midtask-Injection statt Verwerfen: Nachricht in die laufende Aufgabe einreihen
+            _rm_b = (getattr(client, "rooms", {}) or {}).get(room_id)
+            _um_b = (getattr(_rm_b, "users", {}) or {}).get(sender) if _rm_b else None
+            _disp_b = ((getattr(_um_b, "display_name", "") or getattr(_um_b, "name", "") or "") if _um_b else "") or sender
+            _ack_b = _inj_try_admit(config, room_id, len(room_members), sender, _run_owner.get(room_id, ""), _disp_b, body)
+            if _ack_b is not None:
+                logger.info("Matrix: %s busy — Nachricht nach %s injiziert", sender, room_id)
+                reply = _ack_b  # '' = stumm uebernommen
+            else:
+                logger.info("Matrix: %s ist busy — neue Nachricht in %s verworfen", sender, room_id)
+                reply = (
+                    "MiniAssistant ist noch beschäftigt — bitte versuche es gleich nochmal "
+                    "oder sende `/abort` bzw. `/abbruch` zum Abbrechen."
+                )
         elif not (_dl := _chk_daily_limit(config, "matrix", room_id, sender))[0]:
             logger.info("Matrix: %s über Tageslimit in %s — Nachricht verworfen (notify=%s)", sender, room_id, _dl[1])
             # Hinweis nur bei der ersten abgelehnten Nachricht des Tages, danach still.
@@ -1842,6 +1911,7 @@ async def run_matrix_bot(config: dict[str, Any]) -> None:
             ) if _dl[1] else None
         else:
             _busy_users.add(sender)
+            _run_owner[room_id] = sender
             try:
                 # Pending Images + Documents abholen (keyed by sender+room — kein Cross-Chat-Leak)
                 _pend_key = f"{sender}|{room_id}"
@@ -1934,14 +2004,58 @@ async def run_matrix_bot(config: dict[str, Any]) -> None:
                         await room_typing(room_id, False)
                     except Exception:
                         pass
+                # Idle-Drain der Inject-Queue uebernimmt danach das Busy-Release (Race-Schutz)
+                _busy_held = True
             finally:
-                _busy_users.discard(sender)
+                if not _busy_held:
+                    _run_owner.pop(room_id, None)
+                    _busy_users.discard(sender)
         if reply:
             from miniassistant.scheduler import _SILENT_SENTINELS
             if reply.strip() in _SILENT_SENTINELS:
                 logger.info("Matrix: Antwort ist Silent-Sentinel (%s) — kein Send", reply.strip())
             else:
                 await _send_room_message(client, room_id, reply)
+        if _busy_held:
+            # Idle-Drain (OpenCode-Pattern): nach Task-Abschluss die Inject-Queue abarbeiten —
+            # faengt Nachrichten, die nach der letzten Runde oder nach /stop eingetroffen sind.
+            try:
+                from miniassistant.group_rooms import get_room_settings as _grs_d
+                from miniassistant.injection import drain_for_chat as _inj_dr, format_entry as _inj_fmt
+                while True:
+                    _rs_d = _grs_d(config, "matrix", room_id)
+                    if not bool(_rs_d.get("mid_task_inject", config.get("mid_task_inject", True))):
+                        break
+                    _cm_d = (str(_rs_d.get("context") or "").strip().lower())
+                    _grp_d = (_cm_d == "group") if _cm_d in ("group", "agent") else (len(room_members) > 2)
+                    _ctx_d = {"user_id": sender, "room_id": room_id, "group_mode": _grp_d}
+                    _ents_d = _inj_dr(_ctx_d, include_queue=True)
+                    if not _ents_d:
+                        break
+                    _txt_d = "\n\n".join(_inj_fmt(_ctx_d, _e) for _e in _ents_d)
+                    _uid_d = _ents_d[0].get("uid") or sender
+                    _imgs_d = None
+                    for _e in _ents_d:
+                        if _e.get("images"):
+                            _imgs_d = (_imgs_d or []) + _e["images"]
+                    logger.info("Matrix: Injection-Followup — %d Eintrag/Eintraege von %s in %s", len(_ents_d), _uid_d, room_id)
+                    try:
+                        _resp_d = await asyncio.get_event_loop().run_in_executor(
+                            None,
+                            lambda u=_uid_d, t=_txt_d, im=_imgs_d, mc=len(room_members): _get_chat_response(config, u, t, matrix_sessions, images=im, room_id=room_id, member_count=mc),
+                        )
+                    except Exception as e:
+                        logger.exception("Matrix: Injection-Followup fehlgeschlagen: %s", e)
+                        break
+                    if _resp_d:
+                        from miniassistant.scheduler import _SILENT_SENTINELS as _ss_d
+                        if _resp_d.strip() in _ss_d:
+                            logger.info("Matrix: Injection-Followup Silent-Sentinel — kein Send")
+                        else:
+                            await _send_room_message(client, room_id, _resp_d)
+            finally:
+                _run_owner.pop(room_id, None)
+                _busy_users.discard(sender)
 
     async def on_encrypted_message(room_id: str, event: Any) -> None:
         """Wird nur aufgerufen, wenn nio den Event als MegolmEvent übergibt – also nach gescheitertem Entschlüsselungsversuch (Key fehlt). Raum bleibt verschlüsselt; wir markieren ihn nirgends als unverschlüsselt. Key-Request senden, dann Hinweis oder Auth-Code."""

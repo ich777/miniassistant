@@ -2427,6 +2427,19 @@ async def chat_page(request: Request):
       const contentEl = document.getElementById("stream-content");
       const wrap = container.querySelector(".content");
       if (!wrap) return;
+      if (doneData && doneData.injected) {{
+        // Midtask-Injection: Nachricht steht schon im Chat — nur Bestueckung zeigen
+        if (thinkingEl) thinkingEl.remove();
+        if (contentEl)  contentEl.remove();
+        const note = document.createElement("p");
+        note.style.cssText = "color:var(--muted);font-style:italic;margin:0.2em 0;";
+        note.textContent = "📬 In die laufende Aufgabe übernommen";
+        wrap.appendChild(note);
+        container.id = "";
+        log.scrollTop = log.scrollHeight;
+        form.querySelector("button[type=submit]").disabled = false;
+        return;
+      }}
       // doneData.content ist bereinigt (thinking/tool_call-XML entfernt) → bevorzugen
       // doneData.thinking enthält extrahierten Denktext (vLLM: aus Content, Ollama: native)
       var contentText  = (doneData && doneData.content)  ? doneData.content.trim()  : (contentEl  ? contentEl.textContent.trim()  : "");
@@ -3352,14 +3365,47 @@ def _save_chat_to_file(session: dict, user_msg: str, assistant_msg: str) -> None
         _generate_title_bg(session, user_msg)
 
 
+def _try_inject_message(session_id: str, session: dict, message: str, images: list | None = None) -> bool:
+    """Nachricht bei beschaeftigter Session in die laufende Aufgabe injizieren (OpenCode-Steering).
+    Key folgt dem Chat-Kontext des laufenden Runs (web:<sid> bzw. show:<device>)."""
+    from miniassistant.injection import admit, enabled_for, key_for_chat
+    cfg = session.get("config") or {}
+    ctx = dict(cfg.get("_chat_context") or {})
+    if not ctx.get("user_id"):
+        ctx["user_id"] = f"web:{session_id}"
+    if not key_for_chat(ctx) or not enabled_for(cfg, ctx):
+        return False
+    return bool(admit(ctx, message or "", images=images, uid=str(ctx.get("user_id"))))
+
+
 def _handle_user_input_locked(session_id: str, session: dict, message: str):
     """handle_user_input unter dem Per-Session-Lock (im Executor-Thread aufrufen).
     None = Session ist beschäftigt (Lock nicht bekommen)."""
     lock = _get_session_lock(session_id)
     if not lock.acquire(timeout=5.0):
+        # Midtask-Injection: Nachricht in die laufende Aufgabe uebernehmen statt ablehnen
+        if _try_inject_message(session_id, session, message):
+            return ("📬 In die laufende Aufgabe übernommen.", session, None, None, None, None)
         return None
     try:
-        return handle_user_input(session, message)
+        result = handle_user_input(session, message)
+        # Idle-Drain (OpenCode-Pattern): Inject-Queue nach Task-Abschluss abarbeiten
+        # — faengt Nachrichten, die nach der letzten Runde oder nach /stop eingetroffen sind.
+        from miniassistant.injection import drain_for_chat as _inj_dr_h
+        _sess_h = result[1] if len(result) > 1 and isinstance(result[1], dict) else session
+        _ctx_h = dict((_sess_h.get("config") or {}).get("_chat_context") or {})
+        if not _ctx_h.get("user_id"):
+            _ctx_h["user_id"] = f"web:{session_id}"
+        while True:
+            _ents_h = _inj_dr_h(_ctx_h, include_queue=True)
+            if not _ents_h:
+                break
+            _txt_h = "\n\n".join(str(_e.get("text") or "") for _e in _ents_h)
+            _log.info("Web: Injection-Followup — %d Eintrag/Eintraege in Session %s", len(_ents_h), session_id)
+            result = handle_user_input(_sess_h, _txt_h)
+            if len(result) > 1 and isinstance(result[1], dict):
+                _sess_h = result[1]
+        return result
     finally:
         lock.release()
 
@@ -3372,10 +3418,31 @@ def _chat_stream_generator(session_id: str, session: dict, message: str, images:
     lock = _get_session_lock(session_id)
     if not lock.acquire(timeout=5.0):
         import json as _json
+        # Midtask-Injection: in die laufende Aufgabe einreihen statt Busy-Fehler
+        if _try_inject_message(session_id, session, message, images):
+            yield _json.dumps({"type": "done", "session_id": session_id, "content": "", "injected": True}, ensure_ascii=False) + "\n"
+            return
         yield _json.dumps({"type": "done", "session_id": session_id, "content": "", "error": _SESSION_BUSY_MSG}, ensure_ascii=False) + "\n"
         return
     try:
         yield from _chat_stream_generator_locked(session_id, session, message, images=images)
+        # Idle-Drain (OpenCode-Pattern): Inject-Queue nach Task-Abschluss abarbeiten —
+        # faengt Nachrichten, die nach der letzten Runde oder nach /stop eingetroffen sind.
+        from miniassistant.injection import drain_for_chat as _inj_dr_w
+        _ctx_w = dict((session.get("config") or {}).get("_chat_context") or {})
+        if not _ctx_w.get("user_id"):
+            _ctx_w["user_id"] = f"web:{session_id}"
+        while True:
+            _ents_w = _inj_dr_w(_ctx_w, include_queue=True)
+            if not _ents_w:
+                break
+            _txt_w = "\n\n".join(str(_e.get("text") or "") for _e in _ents_w)
+            _imgs_w: list | None = None
+            for _e in _ents_w:
+                if _e.get("images"):
+                    _imgs_w = (_imgs_w or []) + _e["images"]
+            _log.info("Web: Injection-Followup — %d Eintrag/Eintraege in Session %s", len(_ents_w), session_id)
+            yield from _chat_stream_generator_locked(session_id, session, _txt_w, images=_imgs_w)
     finally:
         lock.release()
 

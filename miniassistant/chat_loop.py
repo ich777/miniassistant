@@ -6269,6 +6269,36 @@ def _extract_tool_calls(message: dict[str, Any]) -> list[tuple[str, dict[str, An
     return out
 
 
+def _inject_pending(
+    config: dict[str, Any],
+    msgs: list[dict[str, Any]],
+    *,
+    include_queue: bool,
+    keep: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Pending Inject-Nachrichten an einer Task-Grenze uebernehmen (OpenCode-artige steer/queue-Queues).
+    include_queue=False nur steers (mitten in der Arbeit), True plus eine queue-Nachricht (Task-Ende).
+    keep: optionale Liste — bereitgestellte Message-Dicts werden zusaetzlich abgelegt, damit sie
+    ein Modell-Fallback-Retry mit msgs-Reset nicht verschluckt. Gibt die Eintraege zurueck."""
+    _ctx = config.get("_chat_context") or {}
+    if not _ctx:
+        return []
+    from miniassistant.injection import drain_for_chat, enabled_for, format_entry
+    if not enabled_for(config, _ctx):
+        return []
+    _entries = drain_for_chat(_ctx, include_queue=include_queue)
+    for _e in _entries:
+        _m: dict[str, Any] = {"role": "user", "content": format_entry(_ctx, _e)}
+        if _e.get("images"):
+            _m["images"] = _e["images"]
+        msgs.append(_m)
+        if keep is not None:
+            keep.append(dict(_m))
+    if _entries:
+        _log.info("Midtask-Injection: %d Nachricht(en) uebernommen (queue=%s)", len(_entries), include_queue)
+    return _entries
+
+
 def chat_round(
     config: dict[str, Any],
     messages: list[dict[str, Any]],
@@ -6392,8 +6422,14 @@ def chat_round(
         _avail_tok = max(500, _compact_num_ctx - _sys_tok - _hist_tok - _tools_tok - _reserve)
         user_content = _fit_docs(user_content, _avail_tok * 3)
 
+    _inj_ents: list[dict[str, Any]] = []
     for try_model in models_to_try:
         msgs = list(compacted_messages)
+        # Midtask-Injection: Backlog vor der neuen Nachricht uebernehmen (Race-Fall nach Task-Ende).
+        # keep-Liste haelt injizierte Messages ueber Modell-Fallback-Retries (msgs-Reset) fest.
+        if _inj_ents:
+            msgs.extend(_inj_ents)
+        _inject_pending(config, msgs, include_queue=False, keep=_inj_ents)
         user_msg: dict[str, Any] = {"role": "user", "content": user_content}
         if images:
             user_msg["images"] = images
@@ -6448,6 +6484,9 @@ def chat_round(
                         msgs_final = msgs
                         effective_model = try_model
                         break
+                # Midtask-Injection vor dem Modell-Call (Round-Grenze, nur steers)
+                if rounds > 0 and _inject_pending(config, msgs, include_queue=False, keep=_inj_ents):
+                    _log.debug("chat_round: Injection vor Runde %d", rounds)
                 last_msgs_before_call = list(msgs)
                 options = get_options_for_model(config, try_model)
                 tools = tools_schema if _provider_supports_tools(config, try_model) else []
@@ -6618,6 +6657,10 @@ def chat_round(
                     if msg.get("content"):
                         _aal.log_response(config, msg["content"], tps=_aal.extract_tps(response, time.monotonic() - _t0, msg["content"], msg.get("thinking") or ""))
                         _response_logged = True
+                    # Task-Ende: pending Inject-Nachrichten fortsetzen lassen statt done
+                    if _inject_pending(config, msgs, include_queue=True, keep=_inj_ents):
+                        rounds += 1
+                        continue
                     break
 
                 # Wenn Tool-Calls aus Thinking extrahiert wurden und Content leer ist,
@@ -7177,6 +7220,9 @@ def chat_round_stream(
                 pass
         user_content, images = describe_images_with_vl_model(config, images, user_content, model)
 
+    # Midtask-Injection: Backlog vor der neuen Nachricht uebernehmen (Race-Fall nach Task-Ende)
+    if _inject_pending(config, msgs, include_queue=False):
+        yield {"type": "status", "message": "Nachrichten uebernommen"}
     user_msg: dict[str, Any] = {"role": "user", "content": user_content}
     if images:
         user_msg["images"] = images
@@ -7238,6 +7284,9 @@ def chat_round_stream(
                 _last_real_ctx = None
                 _msgs_len_at_call = len(msgs)
                 yield {"type": "status", "message": "Verlauf komprimiert."}
+        # Midtask-Injection vor dem Modell-Call (Round-Grenze, nur steers)
+        if rounds > 0 and _inject_pending(config, msgs, include_queue=False):
+            yield {"type": "status", "message": "Neue Nachricht in die laufende Aufgabe übernommen"}
         try_model = models_to_try[_model_idx]
         effective_model = try_model
         think = get_think_for_model(config, try_model)
@@ -7628,6 +7677,12 @@ def chat_round_stream(
 
             # Content/Thinking aus den gestreamten Deltas verwenden (Done-Chunk hat oft leere Werte)
             msgs.append({"role": "assistant", "content": _rc, "thinking": _rt})
+
+            # Task-Ende: pending Inject-Nachrichten fortsetzen lassen statt done
+            if _inject_pending(config, msgs, include_queue=True):
+                yield {"type": "status", "message": "Nachricht übernommen — Aufgabe wird fortgesetzt"}
+                rounds += 1
+                continue
 
             # Stuck-Prevention: wenn kein Content, Nudge senden
             # Aber NICHT wenn send_image erfolgreich war (Bild IST die Antwort)
@@ -8490,6 +8545,13 @@ def handle_user_input(
     _stripped_for_check = _re_new.sub(r"^[@]?[a-zA-Z][a-zA-Z0-9_-]{1,30}\s*[:,]?\s+", "", raw, count=1)
     _lower_raw = _normalize_cmd(_stripped_for_check.strip()).lower()
     _is_new_cmd = _lower_raw in ("/new", "/neu") or _lower_raw.startswith(("/new ", "/neu "))
+    if _is_new_cmd:
+        # Inject-Queue mit leeren — alte Nachrichten sollen nicht in die neue Session wehen
+        try:
+            from miniassistant.injection import clear_for_chat
+            clear_for_chat(config.get("_chat_context") or {})
+        except Exception:
+            pass
     if _is_new_cmd and not allow_new_session:
         # matrix/discord: Session-Erstellung verboten, aber Verlauf trotzdem leeren + Confirm senden
         try:

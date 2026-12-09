@@ -151,6 +151,9 @@ def build_group_chat_context(
     lang = (room_settings.get("language") or "auto").strip().lower()
     ctx["language_override"] = lang if lang and lang != "auto" else None
     ctx["room_model"] = str(room_settings.get("model") or "").strip()
+    # mid_task_inject: per-Raum-Override fuer die Midtask-Injection (ungesetzt = globaler Default)
+    if room_settings.get("mid_task_inject") is not None:
+        ctx["mid_task_inject"] = bool(room_settings.get("mid_task_inject"))
     if context_mode != "group":
         ctx["group_mode"] = False
         return ctx
