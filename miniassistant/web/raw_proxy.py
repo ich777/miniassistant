@@ -9,7 +9,9 @@ Ausnahme Raum-Persona: nennt ein Client den Raum (Header X-MA-Room oder 'room' i
 Body), wird der Persona-System-Prompt (AGENTS/SOUL/IDENTITY/USER, Memory, Sprache)
 vor die Nachrichten gesetzt — Werkzeug-Loop und Tool-Ausführung bleiben beim Client.
 
-Auth: Optional über raw_proxy.token (wenn konfiguriert), sonst ohne Auth.
+Auth: ausschliesslich raw_proxy.keys — mehrere API-Keys ("Anwendungen"), je mit
+eigener allowed_models-Liste und rate_limit. Ohne einen einzigen aktiven Key ist
+der Proxy nicht nutzbar (503).
 """
 from __future__ import annotations
 
@@ -17,6 +19,7 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import time
 from typing import Any
 
@@ -86,7 +89,10 @@ def _build_room_persona(config: dict[str, Any], room: str, user: str, model: str
 def _inject_persona(body: dict[str, Any], persona: str) -> None:
     """Persona vor die Messages setzen. Strikte Chat-Templates (z.B. qwen3.x unter
     llama.cpp) verlangen genau EINE system-Nachricht an Index 0 — daher werden alle
-    vorhandenen system-Nachrichten des Clients zu einer merged (Persona zuerst)."""
+    vorhandenen system-Nachrichten des Clients zu einer merged (Persona zuerst).
+    Client-System-Content VOR den End-of-instructions-Marker der Persona einfügen,
+    damit unter dem Marker ausschließlich Konversation steht."""
+    from miniassistant.agent_loader import append_system_note
     msgs = body.get("messages")
     if not isinstance(msgs, list):
         msgs = []
@@ -96,57 +102,108 @@ def _inject_persona(body: dict[str, Any], persona: str) -> None:
     ]
     rest = [m for m in msgs
             if not (isinstance(m, dict) and m.get("role") == "system" and isinstance(m.get("content"), str))]
-    merged = "\n\n".join([persona] + system_parts)
+    merged = persona
+    for part in system_parts:
+        merged = append_system_note(merged, part)
     rest.insert(0, {"role": "system", "content": merged})
     body["messages"] = rest
 
 
-def _record_usage(config: dict[str, Any], model: str, call_type: str, t0: float) -> None:
-    """Schreibt Usage-Eintrag mit scope 'raw' (noop wenn track_usage aus)."""
+def _record_usage(config: dict[str, Any], model: str, call_type: str, t0: float,
+                  key_name: str = "") -> None:
+    """Schreibt Usage-Eintrag mit scope 'raw' (noop wenn track_usage aus).
+    key_name: Name des verwendeten raw_proxy.keys-Eintrags — Statistik bleibt
+    insgesamt 'raw', zeigt aber das Breakdown pro Key."""
     try:
         from miniassistant.usage import record as _usage_record
         # Shallow-Copy: _chat_context setzen ohne geteilte config zu mutieren.
-        _cfg = {**config, "_chat_context": {"raw_mode": True}}
+        _cfg = {**config, "_chat_context": {"raw_mode": True, "raw_key": key_name}}
         _usage_record(_cfg, model, call_type, time.monotonic() - t0)
     except Exception:
         _log.debug("raw usage record failed", exc_info=True)
 
 
 # ---------------------------------------------------------------------------
-#  Auth helper
+#  Auth
 # ---------------------------------------------------------------------------
 
-def _require_token(request: Request) -> None:
-    """Prüft Token für Raw-Proxy."""
+def _extract_token(request: Request) -> str:
+    auth = request.headers.get("Authorization")
+    token = ""
+    if auth and auth.startswith("Bearer "):
+        token = auth[7:].strip()
+    if not token:
+        token = request.query_params.get("token") or ""
+    return token.strip()
+
+
+def _authenticate(request: Request) -> dict[str, Any]:
+    """Authentifiziert gegen raw_proxy.keys. Rueckgabe: Match-Entry
+    {name, allowed_models, rate_limit}.
+    Sicherheit: alle Kandidaten werden verglichen (kein Early-Exit — sonst
+    verraelaet die Antwortzeit die Position des treffenden Tokens),
+    fehlender und falscher Token liefern identische 401 (keine Enumeration)."""
     import secrets as _secrets
     config = load_config()
     raw_cfg = config.get("raw_proxy") or {}
     if not raw_cfg.get("enabled", False):
-        return  # Raw-Proxy deaktiviert → alles erlauben
+        return {}  # Raw-Proxy deaktiviert → Handlers liefern 404
 
-    expected = raw_cfg.get("token")
-    if not expected:
-        raise HTTPException(status_code=503, detail="Raw proxy token not initialized — restart the server")
+    candidates: list[tuple[str, dict[str, Any]]] = []
+    for k in raw_cfg.get("keys") or []:
+        if not isinstance(k, dict) or not str(k.get("token") or ""):
+            continue  # Leertoken nimmt nie an der Auth teil
+        candidates.append((str(k["token"]), {
+            "name": str(k.get("name") or ""),
+            "enabled": bool(k.get("enabled", True)),
+            "allowed_models": [str(m) for m in (k.get("allowed_models") or [])],
+            "rate_limit": int(k.get("rate_limit") or 0),
+        }))
+    if not candidates:
+        raise HTTPException(status_code=503, detail="No raw proxy keys configured — add one in the Web UI")
 
-    auth = request.headers.get("Authorization")
-    token = None
-    if auth and auth.startswith("Bearer "):
-        token = auth[7:].strip()
-    if not token:
-        token = request.query_params.get("token")
-    if token and _secrets.compare_digest(token, expected):
+    token = _extract_token(request)
+    match: dict[str, Any] | None = None
+    if token:
+        # Alle Kandidaten vergleichen, keiner uebersprungen — uniformes Timing
+        # unabhaengig davon ob ein Token existiert/deaktiviert ist, und ein
+        # Match auf einen deaktivierten Key wird lokal sichtbar statt unsichtbar.
+        for cand, entry in candidates:
+            if _secrets.compare_digest(token, cand):
+                match = entry
+    if match is None or not match.get("enabled", True):
+        if match is not None:
+            _log.warning("raw_proxy: Token des deaktivierten Keys %r verwendet — Zugang bleibt zu",
+                         match.get("name"))
+        raise HTTPException(status_code=401, detail="Invalid or missing token")
+    return match
+
+
+# Sliding-Window-Limit pro Key-Name: hinter einem Reverse-Proxy teilen sich alle
+# Clients eine IP, das IP-basierte raw_proxy.rate_limit kann also von einem Key
+# fuer alle blockiert werden. 0 = aus.
+_key_buckets: dict[str, list[float]] = {}
+_key_bucket_lock = threading.Lock()
+_KEY_WINDOW = 60.0
+
+
+def _check_key_rate(key_entry: dict[str, Any]) -> None:
+    limit = int(key_entry.get("rate_limit") or 0)
+    name = str(key_entry.get("name") or "")
+    if limit <= 0 or not name:
         return
+    now = time.time()
+    with _key_bucket_lock:
+        ts = [t for t in _key_buckets.get(name, []) if now - t < _KEY_WINDOW]
+        if len(ts) >= limit:
+            _key_buckets[name] = ts
+            raise HTTPException(status_code=429, detail=f"Key rate limit exceeded ({limit}/min)")
+        ts.append(now)
+        _key_buckets[name] = ts
 
-    raise HTTPException(status_code=401, detail="Invalid or missing token")
 
-
-def _is_model_allowed(raw_cfg: dict[str, Any], model_id: str) -> bool:
-    """Prüft ob ein Modell über den Raw-Proxy erlaubt ist.
-    allowed_models: Liste — wenn leer/nicht gesetzt, sind ALLE Modelle erlaubt.
-    Matching: 'qwen3-35b-a3b' trifft 'llama-swap/qwen3-35b-a3b' (Suffix-Match)."""
-    allowed = raw_cfg.get("allowed_models") or []
-    if not allowed:
-        return True
+def _model_in_list(allowed: list[Any], model_id: str) -> bool:
+    """Matching: 'qwen3-35b-a3b' trifft 'llama-swap/qwen3-35b-a3b' (Suffix-Match)."""
     model_lower = model_id.lower()
     model_suffix = model_id.split("/", 1)[-1].lower() if "/" in model_id else model_lower
     for entry in allowed:
@@ -155,6 +212,13 @@ def _is_model_allowed(raw_cfg: dict[str, Any], model_id: str) -> bool:
         if e == model_lower or e_suffix == model_suffix:
             return True
     return False
+
+
+def _is_model_allowed(key_entry: dict[str, Any], model_id: str) -> bool:
+    """Allowlist: nur die Key-eigene allowed_models-Liste entscheidet
+    (fehlende/leere Liste = alle Modelle erlaubt)."""
+    allowed = key_entry.get("allowed_models") or []
+    return not allowed or _model_in_list(allowed, model_id)
 
 
 def _get_provider_for_model(config: dict[str, Any], model_id: str) -> tuple[str | None, dict[str, Any] | None]:
@@ -213,8 +277,10 @@ def _get_provider_url_and_key(provider_cfg: dict[str, Any]) -> tuple[str, str | 
 
 @router.get("/models")
 async def list_models(request: Request):
-    """Listet alle Modelle von allen konfigurierten OpenAI-kompatiblen Providern."""
-    _require_token(request)
+    """Listet alle Modelle von allen konfigurierten OpenAI-kompatiblen Providern
+    (gefiltert auf die dem verwendeten Token erlaubten Modelle)."""
+    key_entry = _authenticate(request)
+    _check_key_rate(key_entry)
 
     config = load_config()
     raw_cfg = config.get("raw_proxy") or {}
@@ -250,7 +316,7 @@ async def list_models(request: Request):
                 for m in data.get("data") or []:
                     model_id = m.get("id", "")
                     full_id = f"{prov_name}/{model_id}"
-                    if model_id and _is_model_allowed(raw_cfg, full_id):
+                    if model_id and _is_model_allowed(key_entry, full_id):
                         all_models.append({
                             "id": full_id,
                             "object": "model",
@@ -276,7 +342,8 @@ async def list_models(request: Request):
 @router.post("/chat/completions")
 async def chat_completions(request: Request):
     """Leitet Chat-Completion Request direkt an den Provider weiter."""
-    _require_token(request)
+    key_entry = _authenticate(request)
+    _check_key_rate(key_entry)
     
     config = load_config()
     raw_cfg = config.get("raw_proxy") or {}
@@ -290,8 +357,10 @@ async def chat_completions(request: Request):
     if not model:
         raise HTTPException(status_code=400, detail="model parameter required")
 
-    if not _is_model_allowed(raw_cfg, model):
+    if not _is_model_allowed(key_entry, model):
         raise HTTPException(status_code=403, detail=f"Model not allowed via raw proxy: {model}")
+
+    _key_name = str(key_entry.get("name") or "")
 
     # Provider für Modell finden
     prov_name, prov_cfg = _get_provider_for_model(config, model)
@@ -402,7 +471,7 @@ async def chat_completions(request: Request):
                             break
                         yield chunk
                 finally:
-                    _record_usage(config, resolved_model, "raw", _t0)
+                    _record_usage(config, resolved_model, "raw", _t0, _key_name)
 
             return StreamingResponse(
                 _async_stream(),
@@ -420,7 +489,7 @@ async def chat_completions(request: Request):
                 lambda: httpx.post(url, headers=headers, json=body, timeout=_timeout),
             )
             r.raise_for_status()
-            _record_usage(config, resolved_model, "raw", _t0)
+            _record_usage(config, resolved_model, "raw", _t0, _key_name)
             _resp = r.json()
             if room:
                 try:
@@ -445,7 +514,8 @@ async def chat_completions(request: Request):
 @router.post("/completions")
 async def completions(request: Request):
     """Leidet Text-Completion Request direkt an den Provider weiter."""
-    _require_token(request)
+    key_entry = _authenticate(request)
+    _check_key_rate(key_entry)
     
     config = load_config()
     raw_cfg = config.get("raw_proxy") or {}
@@ -459,7 +529,7 @@ async def completions(request: Request):
     if not model:
         raise HTTPException(status_code=400, detail="model parameter required")
 
-    if not _is_model_allowed(raw_cfg, model):
+    if not _is_model_allowed(key_entry, model):
         raise HTTPException(status_code=403, detail=f"Model not allowed via raw proxy: {model}")
 
     prov_name, prov_cfg = _get_provider_for_model(config, model)
@@ -490,7 +560,7 @@ async def completions(request: Request):
             lambda: httpx.post(url, headers=headers, json=body, timeout=120),
         )
         r.raise_for_status()
-        _record_usage(config, resolved_model, "raw", _t0)
+        _record_usage(config, resolved_model, "raw", _t0, str(key_entry.get("name") or ""))
         return JSONResponse(r.json())
     except httpx.HTTPStatusError as e:
         raise HTTPException(status_code=e.response.status_code, detail=e.response.text)

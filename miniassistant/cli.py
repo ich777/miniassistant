@@ -17,7 +17,6 @@ from miniassistant.config import (
     load_config,
     save_config,
     ensure_token,
-    ensure_raw_proxy_token,
     config_path,
     DEFAULT_OLLAMA_BASE_URL,
     DEFAULT_BIND_PORT,
@@ -584,7 +583,6 @@ def serve(ctx: click.Context, host: str | None, port: int | None) -> None:
     h = host or config.get("server", {}).get("host", "127.0.0.1")
     p = port or config.get("server", {}).get("port", DEFAULT_BIND_PORT)
     token = ensure_token(config)
-    raw_proxy_token = ensure_raw_proxy_token(config)
     # Klickbare URLs mit echten IPs erzeugen (0.0.0.0 ist nicht klickbar)
     display_hosts: list[str] = []
     if h in ("0.0.0.0", "::"):
@@ -627,8 +625,13 @@ def serve(ctx: click.Context, host: str | None, port: int | None) -> None:
 
     console.print(f"Server: http://{h}:{p}")
     console.print("Token (für API/Web):", token)
-    if raw_proxy_token:
-        console.print("Raw-Proxy Token:   ", raw_proxy_token)
+    _rp = config.get("raw_proxy") or {}
+    if _rp.get("enabled"):
+        _rk = _rp.get("keys") or []
+        if _rk:
+            console.print(f"Raw-Proxy Keys:     {len(_rk)} Anwendung(en): " + ", ".join(str(k.get("name")) for k in _rk))
+        else:
+            console.print("[yellow]Raw-Proxy ist aktiv, hat aber keine Sub-Keys – /raw/v1/ liefert 503, bis in der Web-UI ein Key angelegt wird.[/yellow]")
     # Warnung wenn Server auf allen Interfaces lauscht aber kein Token gesetzt ist
     if h in ("0.0.0.0", "::") and not (config.get("server") or {}).get("token"):
         console.print("[bold red]⚠ Sicherheitswarnung:[/bold red] Server lauscht auf allen Interfaces (0.0.0.0) ohne Token – alle Netzwerkteilnehmer haben uneingeschränkten Zugriff.")
@@ -713,27 +716,41 @@ def serve(ctx: click.Context, host: str | None, port: int | None) -> None:
 
 @main.command("token", help="Token anzeigen oder neu generieren")
 @click.option("--regenerate", is_flag=True, help="Neuen Token generieren und speichern")
-@click.option("--raw-proxy", is_flag=True, help="Raw-Proxy Token anzeigen/generieren")
+@click.option("--raw-proxy", is_flag=True, help="Raw-Proxy Sub-Keys anzeigen/neu anlegen")
 @click.pass_context
 def token_cmd(ctx: click.Context, regenerate: bool, raw_proxy: bool) -> None:
     config = load_config(ctx.obj.get("project_dir"))
     
     if raw_proxy:
-        # Raw-Proxy Token
+        # Raw-Proxy: nur Sub-Keys (jeder mit eigenem Token)
         raw_cfg = config.get("raw_proxy") or {}
         if not raw_cfg.get("enabled"):
             console.print("[yellow]Raw-Proxy ist nicht aktiviert[/yellow]")
             console.print("  Füge 'raw_proxy: {enabled: true}' zur Config hinzu")
             return
+        keys = [k for k in (raw_cfg.get("keys") or []) if isinstance(k, dict)]
         if regenerate:
             import secrets
-            token = secrets.token_urlsafe(32)
-            config.setdefault("raw_proxy", {})["token"] = token
+            used = {str(k.get("name") or "") for k in keys}
+            name, i = "cli-key", 2
+            while name in used:
+                name = f"cli-key-{i}"
+                i += 1
+            new_token = secrets.token_urlsafe(32)
+            keys.append({"name": name, "token": new_token, "enabled": True,
+                         "allowed_models": [], "rate_limit": 0})
+            config.setdefault("raw_proxy", {})["keys"] = keys
             save_config(config, ctx.obj.get("project_dir"))
-            console.print("Neuer Raw-Proxy Token generiert und gespeichert.")
+            console.print(f"Neuer Raw-Proxy Sub-Key '{name}' angelegt.")
+            console.print("Token (einmalig anzeigen & aufbewahren):", new_token)
         else:
-            token = ensure_raw_proxy_token(config)
-        console.print("Raw-Proxy Token:", token)
+            if not keys:
+                console.print("Keine Raw-Proxy Sub-Keys — anlegen mit 'miniassistant token --raw-proxy --regenerate' oder in der Web-UI.")
+                return
+            console.print("Raw-Proxy Sub-Keys:")
+            for k in keys:
+                state = "aktiv" if k.get("enabled", True) else "deaktiviert"
+                console.print(f"  {k.get('name')} ({state}) — Token via Web-UI einblendbar")
         return
     
     if regenerate:

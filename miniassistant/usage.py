@@ -12,7 +12,7 @@ from .config import get_config_dir
 
 _log = logging.getLogger(__name__)
 
-_HEADER = ["ts", "model", "type", "seconds", "scope"]
+_HEADER = ["ts", "model", "type", "seconds", "scope", "key"]
 
 
 def _usage_path() -> str:
@@ -34,6 +34,9 @@ def record(config: dict, model: str, call_type: str, duration_s: float) -> None:
         scope = "group"
     else:
         scope = "owner"
+    # raw_proxy.keys: Key-Name als Zusatz (scope bleibt 'raw' — alle Sub-Keys
+    # zahlen gleich, die Statistik zeigt nur das Breakdown).
+    key = str(_cc.get("raw_key") or "") if scope == "raw" else ""
     # Modellname kanonisieren ('provider/realmodel') damit derselbe Backend
     # immer gleich erscheint — egal ob mit/ohne Prefix aufgerufen.
     try:
@@ -55,6 +58,7 @@ def record(config: dict, model: str, call_type: str, duration_s: float) -> None:
                 call_type,
                 f"{duration_s:.2f}",
                 scope,
+                key,
             ])
     except OSError:
         _log.debug("usage record failed", exc_info=True)
@@ -91,12 +95,19 @@ def load(after: datetime | None = None, before: datetime | None = None) -> list[
                     seconds = float(row.get("seconds") or 0)
                 except (TypeError, ValueError):
                     continue
+                # Alte 5-Spalten-CSVs: DictReader legt die ueberzaehlige
+                # key-Spalte unter restkey None ab.
+                key_val = row.get("key")
+                if key_val is None:
+                    _overflow = row.get(None)
+                    key_val = _overflow[0] if isinstance(_overflow, list) and _overflow else ""
                 rows.append({
                     "ts": ts,
                     "model": row.get("model") or "",
                     "type": row.get("type") or "chat",
                     "seconds": seconds,
                     "scope": row.get("scope") or "owner",
+                    "key": str(key_val or ""),
                 })
     except OSError:
         _log.debug("usage load failed", exc_info=True)
@@ -130,6 +141,7 @@ def aggregate(entries: list[dict], group_by: str = "day") -> dict:
             "by_time": [],
             "by_model": [],
             "by_type": [],
+            "raw_keys": [],
         }
 
     total_s = sum(e["seconds"] for e in entries)
@@ -185,6 +197,23 @@ def aggregate(entries: list[dict], group_by: str = "day") -> dict:
         key=lambda x: x["seconds"], reverse=True,
     )
 
+    # --- Raw-Breakdown pro Anwendung (raw_proxy.keys; key='' nur in Alt-CSVs) ---
+    # Zusaetzliche Aufloesung: der Raw-Gesamtwert (summary.raw_*) bleibt identisch,
+    # die Einzelwerte dieser Liste addieren sich exakt auf den Raw-Total.
+    raw_key_buckets: dict[str, dict] = defaultdict(lambda: {"seconds": 0.0, "requests": 0})
+    for e in entries:
+        if e.get("scope") != "raw":
+            continue
+        b = raw_key_buckets[e.get("key") or ""]
+        b["seconds"] += e["seconds"]
+        b["requests"] += 1
+    raw_keys = [
+        {"key": k, "requests": v["requests"], "seconds": round(v["seconds"], 2),
+         "formatted": _fmt_seconds(v["seconds"])}
+        for k, v in raw_key_buckets.items()
+    ]
+    raw_keys.sort(key=lambda x: x["requests"], reverse=True)
+
     # --- group/raw/client totals (für summary cards — nur sichtbar wenn >0) ---
     group_entries = [e for e in entries if e.get("scope") == "group"]
     group_s = sum(e["seconds"] for e in group_entries)
@@ -214,6 +243,7 @@ def aggregate(entries: list[dict], group_by: str = "day") -> dict:
         "by_time": by_time,
         "by_model": by_model,
         "by_type": by_type,
+        "raw_keys": raw_keys,
     }
 
 

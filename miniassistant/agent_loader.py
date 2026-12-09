@@ -1542,6 +1542,29 @@ def _render_advanced_prompt(
     return raw.strip()
 
 
+_SYS_END_MARKER = "*End of system instructions."
+
+
+def append_system_note(system_prompt: str, note: str) -> str:
+    """Fügt eine System-Notiz VOR dem End-of-instructions-Marker ein (statt dahinter).
+    Der Marker deklariert alles Folgende als Konversation — Hints dahinter ([Additional
+    tools], MCP-Note, Chat-Context, Summary) widersprechen dem und werden von strengen
+    Chat-Templates (qwen3.x) als User-Text fehlinterpretiert. Marker fehlt → anhängen."""
+    if not note:
+        return system_prompt
+    note = note.strip()
+    if not note:
+        return system_prompt
+    i = system_prompt.find(_SYS_END_MARKER)
+    if i < 0:
+        return system_prompt + "\n\n" + note
+    line_start = system_prompt.rfind("\n", 0, i) + 1
+    prev_start = system_prompt.rfind("\n", 0, line_start - 1) + 1 if line_start > 1 else 0
+    if system_prompt[prev_start:line_start - 1].strip() == "---":
+        line_start = prev_start
+    return f"{system_prompt[:line_start]}{note}\n\n{system_prompt[line_start:]}"
+
+
 def build_system_prompt(
     config: dict[str, Any] | None = None,
     project_dir: str | None = None,

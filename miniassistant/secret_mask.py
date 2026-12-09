@@ -57,8 +57,9 @@ def collect_secrets(config: dict[str, Any]) -> list[str]:
 
     srv = config.get("server") or {}
     _add(srv.get("token"))
-    rp = config.get("raw_proxy") or {}
-    _add(rp.get("token"))
+    for _rk in (config.get("raw_proxy") or {}).get("keys") or []:
+        if isinstance(_rk, dict):
+            _add(_rk.get("token"))
     _add(config.get("github_token"))
     for prov in (config.get("providers") or {}).values():
         if isinstance(prov, dict):

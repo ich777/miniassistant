@@ -16,7 +16,7 @@ import httpx
 
 _log = logging.getLogger("miniassistant")
 
-from miniassistant.agent_loader import build_system_prompt, refresh_datetime_in_prompt
+from miniassistant.agent_loader import append_system_note, build_system_prompt, refresh_datetime_in_prompt
 from miniassistant.config import load_config
 from miniassistant.ollama_client import (
     chat as ollama_chat,
@@ -2029,10 +2029,9 @@ def _apply_chat_summary(system_prompt: str, chat_summary: str | None) -> str:
     der einzigen system-message landet (Jinja-Template-konform)."""
     if not chat_summary:
         return system_prompt
-    return (
-        system_prompt
-        + "\n\n[Compressed summary of earlier conversation]\n"
-        + chat_summary
+    return append_system_note(
+        system_prompt,
+        "[Compressed summary of earlier conversation]\n" + chat_summary,
     )
 
 
@@ -6324,7 +6323,7 @@ def chat_round(
     _gm_ctx = config.get("_chat_context") or {}
     _gm_allow = set(_gm_ctx.get("tools_allow") or []) if _gm_ctx.get("group_mode") else None
     tools_schema = get_tools_schema(config, allow=_lazy_tool_allow(config, user_content), group_allow=_gm_allow)
-    system_prompt += _lazy_tools_hint(config, tools_schema, _gm_allow)
+    system_prompt = append_system_note(system_prompt, _lazy_tools_hint(config, tools_schema, _gm_allow))
     # Reliability-Guards (gleich wie chat_round_stream — Matrix/Discord laufen über DIESEN Pfad)
     _seen_urls: set[str] = set()
     _url_guard_enabled = bool(config.get("url_hallucination_guard", True))
@@ -6455,14 +6454,17 @@ def chat_round(
                 system_base = _apply_chat_summary(system_prompt, _chat_summary)
                 system_effective = system_base
                 if not tools and not _provider_no_api_tools(config, try_model):
-                    system_effective = (
-                        system_base
-                        + "\n\n[Wichtig: Diesem Modell stehen keine Tools (exec, schedule, web_search) zur Verfügung. Antworte nur mit Text; schlage keine Tool-Aufrufe oder konkreten schedule/exec-Beispiele vor.]"
+                    system_effective = append_system_note(
+                        system_base,
+                        "[Wichtig: Diesem Modell stehen keine Tools (exec, schedule, web_search) zur Verfügung. Antworte nur mit Text; schlage keine Tool-Aufrufe oder konkreten schedule/exec-Beispiele vor.]",
                     )
                 elif not tools and _provider_no_api_tools(config, try_model) and tools_schema:
-                    system_effective = system_base + "\n\n" + _build_no_api_tools_prompt(tools_schema) + _mcp_awareness_note(tools_schema)
+                    system_effective = append_system_note(
+                        system_base,
+                        _build_no_api_tools_prompt(tools_schema) + _mcp_awareness_note(tools_schema),
+                    )
                 elif tools:
-                    system_effective = system_base + _mcp_awareness_note(tools_schema)
+                    system_effective = append_system_note(system_base, _mcp_awareness_note(tools_schema))
                 num_ctx = get_num_ctx_for_model(config, try_model)
                 config["_active_num_ctx"] = num_ctx  # für dynamischen read_url-Cap im Tool-Handler
                 config["_active_model"] = try_model  # für invoke_model-Rekursionsschutz im Tool-Handler
@@ -7103,7 +7105,7 @@ def chat_round_stream(
     tools_schema = get_tools_schema(
         config, allow=_lazy_tool_allow(config, user_content), group_allow=_gm_allow
     )
-    system_prompt += _lazy_tools_hint(config, tools_schema, _gm_allow)
+    system_prompt = append_system_note(system_prompt, _lazy_tools_hint(config, tools_schema, _gm_allow))
     models_cfg = config.get("models") or {}
     per_prov_fb = [resolve_model(config, fb) or fb for fb in (models_cfg.get("fallbacks") or []) if fb]
     global_fb = [resolve_model(config, fb) or fb for fb in (config.get("fallbacks") or []) if fb]
@@ -7244,14 +7246,17 @@ def chat_round_stream(
         system_base = _apply_chat_summary(system_prompt, _chat_summary)
         system_effective = system_base
         if not tools and not _provider_no_api_tools(config, try_model):
-            system_effective = (
-                system_base
-                + "\n\n[Wichtig: Diesem Modell stehen keine Tools (exec, schedule, web_search) zur Verfügung. Antworte nur mit Text; schlage keine Tool-Aufrufe oder konkreten schedule/exec-Beispiele vor.]"
+            system_effective = append_system_note(
+                system_base,
+                "[Wichtig: Diesem Modell stehen keine Tools (exec, schedule, web_search) zur Verfügung. Antworte nur mit Text; schlage keine Tool-Aufrufe oder konkreten schedule/exec-Beispiele vor.]",
             )
         elif not tools and _provider_no_api_tools(config, try_model) and tools_schema:
-            system_effective = system_base + "\n\n" + _build_no_api_tools_prompt(tools_schema) + _mcp_awareness_note(tools_schema)
+            system_effective = append_system_note(
+                system_base,
+                _build_no_api_tools_prompt(tools_schema) + _mcp_awareness_note(tools_schema),
+            )
         elif tools:
-            system_effective = system_base + _mcp_awareness_note(tools_schema)
+            system_effective = append_system_note(system_base, _mcp_awareness_note(tools_schema))
         num_ctx = get_num_ctx_for_model(config, try_model)
         config["_active_num_ctx"] = num_ctx  # für dynamischen read_url-Cap im Tool-Handler
         config["_active_model"] = try_model  # für invoke_model-Rekursionsschutz im Tool-Handler
@@ -8750,7 +8755,7 @@ def handle_user_input(
         if chat_ctx.get("channel_id"):
             _cid_label = "Telegram Chat ID" if chat_ctx.get("platform") == "telegram" else "Discord Channel ID"
             ctx_lines.append(f"{_cid_label}: `{_sanitize_ctx(str(chat_ctx['channel_id']))}`")
-        effective_system_prompt += "\n".join(ctx_lines)
+        effective_system_prompt = append_system_note(effective_system_prompt, "\n".join(ctx_lines))
 
     # Compacting-Check vor chat_round (für Notification bei non-streaming Clients)
     _notify_num_ctx = get_num_ctx_for_model(config, model)

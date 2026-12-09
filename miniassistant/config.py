@@ -654,6 +654,46 @@ def _normalize_mempalace_language(raw: Any) -> list[str]:
     return []
 
 
+def _normalize_raw_proxy_keys(raw: Any) -> list[dict[str, Any]]:
+    """raw_proxy.keys normalisieren: mehrere API-Keys mit eigenen Rechten.
+    Gueltiger Eintrag: {name?, token (Pflicht), enabled? (default True),
+    allowed_models?, rate_limit?}. Deaktivierte Keys bleiben mit Token erhalten
+    (re-aktivierbar), nehmen aber nicht an der Auth teil.
+    Sicherheit: Eintraege ohne Token verworfen (niemals Leertoken als Match),
+    doppelte Tokens dedupliziert (mehrdeutige Auth), Name auf sicheres Alphabet
+    beschraenkt (Landet in Logs + Usage-CSV)."""
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    used_names: set[str] = set()
+    for i, e in enumerate(raw):
+        if not isinstance(e, dict):
+            continue
+        token = str(e.get("token") or "").strip()
+        if not token or token in seen:
+            continue
+        seen.add(token)
+        name = str(e.get("name") or "").strip()
+        if not name or not all(c.isalnum() or c in "._-" for c in name) or len(name) > 64:
+            name = f"key-{i + 1}"
+        while name in used_names:  # Namen sind Auth/Usage-Schluessel -> eindeutig
+            name += "x"
+        used_names.add(name)
+        try:
+            rate_limit = int(e.get("rate_limit") or 0)
+        except (TypeError, ValueError):
+            rate_limit = 0
+        out.append({
+            "name": name,
+            "token": token,
+            "enabled": bool(e.get("enabled", True)),
+            "allowed_models": [str(m).strip() for m in (e.get("allowed_models") or []) if str(m).strip()],
+            "rate_limit": max(0, rate_limit),
+        })
+    return out
+
+
 def _clean_mempalace_for_save(mp: dict[str, Any]) -> dict[str, Any]:
     """Bereinigt mempalace-Dict für YAML-Output: leere Strings/Listen weglassen,
     language mit einem Eintrag als String schreiben statt als Liste."""
@@ -740,9 +780,8 @@ def _merge_with_defaults(data: dict[str, Any]) -> dict[str, Any]:
         "read_url": data.get("read_url") or {},
         "raw_proxy": {
             "enabled": bool((data.get("raw_proxy") or {}).get("enabled", False)),
-            "token": (data.get("raw_proxy") or {}).get("token"),
+            "keys": _normalize_raw_proxy_keys((data.get("raw_proxy") or {}).get("keys")),
             "rate_limit": int((data.get("raw_proxy") or {}).get("rate_limit", 100) or 100),
-            "allowed_models": list((data.get("raw_proxy") or {}).get("allowed_models") or []),
             # Slot-Cache am /raw/v1 default OFF (User-controlled prompts → wenig stabiler Prefix)
             "slot_cache": bool((data.get("raw_proxy") or {}).get("slot_cache", False)),
             # Raum-Persona im Roh-Modus: persona=false schaltet das Spritzen ab,
@@ -931,20 +970,5 @@ def ensure_token(config: dict[str, Any]) -> str:
     if not token:
         token = secrets.token_urlsafe(32)
         config.setdefault("server", {})["token"] = token
-        save_config(config)
-    return token
-
-
-def ensure_raw_proxy_token(config: dict[str, Any]) -> str | None:
-    """Stellt sicher, dass raw_proxy.token gesetzt ist wenn raw_proxy.enabled=True.
-    Gibt None zurück wenn raw_proxy nicht aktiviert ist."""
-    import secrets
-    raw_cfg = config.get("raw_proxy") or {}
-    if not raw_cfg.get("enabled", False):
-        return None
-    token = raw_cfg.get("token")
-    if not token:
-        token = secrets.token_urlsafe(32)
-        config.setdefault("raw_proxy", {})["token"] = token
         save_config(config)
     return token

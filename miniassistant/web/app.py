@@ -981,7 +981,7 @@ async def config_form_page(request: Request):
 .dict-item {{ background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius);
        padding: 0.7em 0.9em; margin-bottom: 0.6em; }}
 .dict-item-header {{ display: flex; gap: 0.5em; align-items: center; margin-bottom: 0.5em; }}
-.dict-item-header input {{ flex: 1; max-width: 320px; }}
+.dict-item-header > input {{ flex: 1; max-width: 320px; }}
 .dict-item-header .btn-remove {{ padding: 0.3em 0.7em; background: var(--danger); color: #fff; }}
 .dict-item-header .btn-remove:hover {{ background: var(--danger); opacity: 0.85; }}
 .btn-add {{ padding: 0.35em 0.9em; background: transparent; border: 1.5px dashed var(--primary);
@@ -1000,6 +1000,12 @@ async def config_form_page(request: Request):
 @media (max-width: 700px) {{ .row-2 {{ grid-template-columns: 1fr; }} }}
 .subsec {{ border-top: 1px dashed var(--border); margin-top: 0.8em; padding-top: 0.7em; }}
 .subsec h4 {{ margin: 0 0 0.5em; font-size: 0.95em; }}
+.rk-row {{ display: flex; gap: 0.4em; align-items: center; flex-wrap: wrap; margin-top: 0.45em; }}
+.rk-row input[type="text"], .rk-row input[type="password"] {{ flex: 1 1 15em; min-width: 0; }}
+.rk-row input[type="number"] {{ flex: 0 0 auto; width: 6.5em; }}
+.rk-row .btn, .rk-row .eye-btn {{ flex: 0 0 auto; white-space: nowrap; }}
+.rk-token {{ font-family: 'SF Mono', Menlo, monospace; font-size: 0.85em; }}
+.rk-add {{ margin-top: 0.7em; }}
 .providers-list {{ display: flex; flex-direction: column; gap: 0.5em; }}
 .providers-list .prov {{ background: var(--bg); padding: 0.6em 0.9em; border-radius: var(--radius); font-size: 0.9em; }}
 .providers-list .prov .pname {{ font-weight: 600; }}
@@ -1214,11 +1220,11 @@ async def config_form_page(request: Request):
         {{ n:"max_retries", t:"int", l:"Max. Retries" }},
     ]}},
 
-    {{ id: "raw_proxy", title: "Raw-Proxy (/raw/v1)", path: "raw_proxy", fields: [
+    {{ id: "raw_proxy", title: "Raw-Proxy (/raw/v1)", path: "raw_proxy",
+       desc: "Aktiv schaltet /raw/v1/ frei. Der Zugriff laeuft ueber Sub-Keys unten — pro Anwendung ein Token mit eigenen Rechten.",
+       fields: [
         {{ n:"enabled", t:"bool", l:"Aktiv" }},
-        {{ n:"token", t:"password", l:"Proxy-Token", secretFlag:"_token_set", revealPath:"raw_proxy.token" }},
-        {{ n:"rate_limit", t:"int", l:"Rate-Limit/min" }},
-        {{ n:"allowed_models", t:"list_inline", l:"Erlaubte Modelle (leer = alle)" }},
+        {{ n:"rate_limit", t:"int", l:"Rate-Limit/min (pro IP)" }},
     ]}},
 
     {{ id: "tuning", title: "Tuning (Timeouts & Limits)", path: "", fields: [
@@ -1466,6 +1472,130 @@ async def config_form_page(request: Request):
     }};
   }}
 
+  // ---- Raw-Proxy Sub-Keys: eigener Endpunkt, sofort wirksam (nicht im Form-Save) ----
+  function renderRawKeys(host) {{
+    var sub = document.createElement("div"); sub.className = "subsec";
+    var h = document.createElement("h4"); h.textContent = "Sub-Keys (Anwendungen für /raw/v1/)"; sub.appendChild(h);
+    var tip = document.createElement("p"); tip.className = "desc";
+    tip.textContent = "Jeder Sub-Key meldet sich mit eigenem Token an (gleicher Pfad /raw/v1/), mit eigener Modell-Allowlist, eigenem Limit und An/Aus-Schalter. Änderungen sind sofort wirksam; den Token blendest du pro Key im Feld über das Augen-Symbol ein und aus.";
+    sub.appendChild(tip);
+    var status = document.createElement("div"); status.className = "desc"; status.style.marginBottom = "0.5em"; sub.appendChild(status);
+    var listBox = document.createElement("div"); sub.appendChild(listBox);
+    var add = document.createElement("div"); add.className = "rk-row rk-add";
+    var nIn = document.createElement("input"); nIn.type = "text"; nIn.placeholder = "Name (z.B. mc-plugin)"; nIn.maxLength = 64;
+    var mIn = document.createElement("input"); mIn.type = "text"; mIn.placeholder = "Modelle, kommagetrennt (leer = alle)";
+    var rIn = document.createElement("input"); rIn.type = "number"; rIn.min = "0"; rIn.placeholder = "Limit/min";
+    var addBtn = document.createElement("button"); addBtn.type = "button"; addBtn.className = "btn btn-add"; addBtn.textContent = "+ Key erstellen";
+    add.appendChild(nIn); add.appendChild(mIn); add.appendChild(rIn); add.appendChild(addBtn);
+    sub.appendChild(add);
+    host.appendChild(sub);
+
+    function apiRk(payload) {{
+      return fetch("/api/raw_proxy/keys" + qs(), {{
+        method: "POST", credentials: "same-origin",
+        headers: {{ "Content-Type": "application/json" }}, body: JSON.stringify(payload)
+      }}).then(function(r) {{ return r.json().then(function(d) {{ return {{ s: r.status, d: d }}; }}); }});
+    }}
+    function rkMsg(t) {{ document.getElementById("msg").textContent = t; }}
+
+    function load() {{
+      fetch("/api/raw_proxy/keys" + qs(), {{ credentials: "same-origin" }})
+        .then(function(r) {{ if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); }})
+        .then(function(d) {{
+          status.textContent = d.enabled
+            ? "Raw-Proxy aktiv. Zugriff ausschließlich über Sub-Keys — ohne Key liefert /raw/v1/ 503."
+            : "Raw-Proxy ist deaktiviert — Sub-Keys werden erst mit 'Aktiv' geprüft.";
+          listBox.innerHTML = "";
+          if (!(d.keys || []).length) {{
+            var e = document.createElement("p"); e.className = "desc";
+            e.textContent = "Noch keine Sub-Keys. Pro Anwendung einen Key anlegen — erst dann ist /raw/v1/ nutzbar.";
+            listBox.appendChild(e);
+            return;
+          }}
+          (d.keys || []).forEach(function(k) {{
+            var it = document.createElement("div"); it.className = "dict-item";
+            var hd = document.createElement("div"); hd.className = "dict-item-header";
+            var lab = document.createElement("label"); lab.style.cssText = "display:inline-flex;align-items:center;gap:0.35em;flex:1;";
+            var cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = !!k.enabled;
+            lab.appendChild(cb);
+            lab.appendChild(document.createTextNode(k.name + (k.enabled ? "" : " (deaktiviert)")));
+            hd.appendChild(lab);
+            var badge = document.createElement("span"); badge.className = "secret-badge";
+            badge.textContent = k.token_set ? "Token gesetzt" : "kein Token";
+            hd.appendChild(badge);
+            var dl = document.createElement("button"); dl.type = "button"; dl.className = "btn btn-remove"; dl.textContent = "Löschen";
+            dl.addEventListener("click", function() {{
+              if (!confirm("Key '" + k.name + "' löschen? Der Token geht damit verloren.")) return;
+              apiRk({{ action: "delete", name: k.name }}).then(function(res) {{
+                if (res.s >= 400) rkMsg(res.d.detail || "Fehler");
+                load();
+              }});
+            }});
+            hd.appendChild(dl);
+            cb.addEventListener("change", function() {{
+              apiRk({{ action: "toggle", name: k.name }}).then(function(res) {{
+                if (res.s >= 400) rkMsg(res.d.detail || "Fehler");
+                load();
+              }});
+            }});
+            it.appendChild(hd);
+            // Token-Feld mit Eye-Toggle — Wert kommt nie ungefragt vom Server,
+            // sondern nur bei Klick auf das Auge (reveal-Endpunkt, Token-pflichtig).
+            var trow = document.createElement("div"); trow.className = "rk-row";
+            var tok = document.createElement("input"); tok.type = "password"; tok.readOnly = true; tok.className = "rk-token";
+            tok.placeholder = k.token_set ? "••••••••••••  (Auge zum Ein-/Ausblenden)" : "kein Token";
+            var eye = document.createElement("button"); eye.type = "button"; eye.className = "eye-btn";
+            eye.textContent = "\\u{{1F441}}"; eye.title = "Token anzeigen";
+            if (!k.token_set) eye.disabled = true;
+            var shown = false;
+            eye.addEventListener("click", function() {{
+              if (shown) {{ tok.type = "password"; shown = false; eye.textContent = "\\u{{1F441}}"; return; }}
+              if (tok.value === "") {{
+                apiRk({{ action: "reveal", name: k.name }}).then(function(res) {{
+                  if (res.s >= 400) {{ rkMsg(res.d.detail || "Fehler"); return; }}
+                  tok.value = res.d.token || "";
+                  tok.type = "text"; shown = true; eye.textContent = "\\u{{1F576}}";
+                }});
+                return;
+              }}
+              tok.type = "text"; shown = true; eye.textContent = "\\u{{1F576}}";
+            }});
+            trow.appendChild(tok); trow.appendChild(eye);
+            it.appendChild(trow);
+            var row = document.createElement("div"); row.className = "rk-row";
+            var md = document.createElement("input"); md.type = "text"; md.value = (k.allowed_models || []).join(", ");
+            md.placeholder = "Erlaubte Modelle, kommagetrennt (leer = alle)";
+            var rl = document.createElement("input"); rl.type = "number"; rl.min = "0"; rl.value = k.rate_limit || 0;
+            rl.title = "Rate-Limit pro Minute (0 = aus)";
+            var sv = document.createElement("button"); sv.type = "button"; sv.className = "btn"; sv.textContent = "Speichern";
+            sv.addEventListener("click", function() {{
+              apiRk({{ action: "update", name: k.name, allowed_models: md.value,
+                      rate_limit: parseInt(rl.value || "0", 10) }}).then(function(res) {{
+                rkMsg(res.s >= 400 ? (res.d.detail || "Fehler") : "Key '" + k.name + "' aktualisiert");
+                if (res.s < 400) load();
+              }});
+            }});
+            row.appendChild(md); row.appendChild(rl); row.appendChild(sv);
+            it.appendChild(row);
+            listBox.appendChild(it);
+          }});
+        }})
+        .catch(function(e) {{ listBox.textContent = "Fehler beim Laden: " + e.message; }});
+    }}
+    addBtn.addEventListener("click", function() {{
+      var nm = nIn.value.trim();
+      if (!nm) {{ rkMsg("Key-Name erforderlich"); return; }}
+      apiRk({{ action: "add", name: nm, allowed_models: mIn.value,
+               rate_limit: parseInt(rIn.value || "0", 10) }}).then(function(res) {{
+        if (res.s >= 400) {{ rkMsg(res.d.detail || "Fehler"); return; }}
+        rkMsg("Sub-Key '" + nm + "' erstellt — Token im neuen Eintrag per Augen-Symbol anzeigen und aufbewahren");
+        nIn.value = ""; mIn.value = ""; rIn.value = "";
+        load();
+      }});
+    }});
+    load();
+  }}
+
   function renderProvidersRO(host, cfg) {{
     var p = document.createElement("p"); p.className = "desc";
     p.textContent = "Provider werden im Raw-YAML-Editor bearbeitet (zu viele Sonderfälle: type, options, model_options, …). Vollständige Ansicht (api_keys maskiert):";
@@ -1564,6 +1694,9 @@ async def config_form_page(request: Request):
       var dictObjGet = makeDictObj(sub2, sec.dictObj, dictObjData);
       body.appendChild(sub2);
       fieldGetters.push({{ dictKey: sec.dictObj.key, get: dictObjGet }});
+    }}
+    if (sec.id === "raw_proxy") {{
+      renderRawKeys(body);
     }}
     box._save = function(out) {{
       var collected = {{}};
@@ -2605,10 +2738,14 @@ def _mask_config_for_form(cfg: dict[str, Any]) -> dict[str, Any]:
     # top-level github_token
     out["_github_token_set"] = _config_has_value(out.get("github_token"))
     out["github_token"] = ""
-    # raw_proxy.token
+    # raw_proxy.keys[*].token — Sub-Key-Tokens nie ausliefern (UI arbeitet mit Flags + reveal)
     rp = out.setdefault("raw_proxy", {})
-    rp["_token_set"] = _config_has_value(rp.get("token"))
-    rp["token"] = ""
+    rks = rp.get("keys")
+    if isinstance(rks, list):
+        for _rk in rks:
+            if isinstance(_rk, dict):
+                _rk["_token_set"] = _config_has_value(_rk.get("token"))
+                _rk["token"] = ""
     # chat_clients.matrix.token / discord.bot_token
     cc = out.get("chat_clients") or {}
     if isinstance(cc, dict):
@@ -2684,12 +2821,27 @@ def _restore_config_secrets(new_cfg: dict[str, Any], original: dict[str, Any]) -
     for path in (
         ["server", "token"],
         ["github_token"],
-        ["raw_proxy", "token"],
         ["chat_clients", "matrix", "token"],
         ["chat_clients", "discord", "bot_token"],
         ["chat_clients", "telegram", "bot_token"],
     ):
         _restore_at(new_cfg, original, path)
+    # raw_proxy.keys[*].token: Listen werden beim Form-Save ersetzt und die UI
+    # liefert sie maskiert (token="") zurueck — Original-Token anhand des
+    # eindeutigen key-Namens restaurieren, sonst die ganze keys-Liste behalten.
+    new_rks = (new_cfg.get("raw_proxy") or {}).get("keys")
+    orig_rks = (original.get("raw_proxy") or {}).get("keys")
+    if isinstance(orig_rks, list) and orig_rks and not isinstance(new_rks, list):
+        new_cfg.setdefault("raw_proxy", {})["keys"] = orig_rks
+    elif isinstance(new_rks, list) and isinstance(orig_rks, list):
+        orig_by_name = {str(ok.get("name")): ok for ok in orig_rks
+                        if isinstance(ok, dict) and ok.get("name")}
+        for nk in new_rks:
+            if not isinstance(nk, dict) or _config_has_value(nk.get("token")):
+                continue
+            ok = orig_by_name.get(str(nk.get("name") or ""))
+            if ok and _config_has_value(ok.get("token")):
+                nk["token"] = ok["token"]
     # providers.*.api_key (auch wenn UI sie nicht editiert: defensiv restaurieren)
     new_provs = new_cfg.get("providers") or {}
     orig_provs = original.get("providers") or {}
@@ -2745,7 +2897,7 @@ async def api_config_reveal(request: Request):
         raise HTTPException(status_code=400, detail="path required")
     parts = path.split(".")
     allowed = False
-    if path in ("server.token", "github_token", "raw_proxy.token",
+    if path in ("server.token", "github_token",
                 "chat_clients.matrix.token", "chat_clients.discord.bot_token",
                 "chat_clients.telegram.bot_token"):
         allowed = True
@@ -2830,6 +2982,127 @@ async def api_config_form_save(request: Request):
             _log.error("Config-Form konnte nicht gespeichert werden: %s", e)
             raise HTTPException(status_code=500, detail=f"Config konnte nicht gespeichert werden: {e}")
     return JSONResponse({"ok": True})
+
+
+# ---------------------------------------------------------------------------
+#  Raw-Proxy Sub-Keys (Anwendungen) — eigener Endpunkt statt Generic-Config-Form,
+#  damit Key-Listen nie durch Listen-Replace beim Form-Save zerstört werden.
+#  Tokens werden serverseitig generiert (secrets) und nur auf explizites
+#  'reveal' (Eye-Toggle in der UI) zurückgegeben.
+# ---------------------------------------------------------------------------
+
+def _raw_key_name_ok(name: str) -> bool:
+    return 1 <= len(name) <= 64 and all(c.isalnum() or c in "._-" for c in name)
+
+
+def _parse_key_models(v: Any) -> list[str]:
+    if isinstance(v, str):
+        parts = [p for p in v.replace(",", " ").split() if p]
+    elif isinstance(v, list):
+        parts = [str(p).strip() for p in v if str(p).strip()]
+    else:
+        parts = []
+    return [p[:128] for p in parts[:100]]
+
+
+def _parse_key_rate(v: Any) -> int:
+    try:
+        n = int(v or 0)
+    except (TypeError, ValueError):
+        n = 0
+    return max(0, min(n, 10000))
+
+
+@app.get("/api/raw_proxy/keys")
+async def api_raw_proxy_keys(request: Request):
+    """Key-Übersicht ohne Token-Werte (nur Metadaten + token_set-Flags)."""
+    _require_token(request)
+    cfg = load_config()
+    rp = cfg.get("raw_proxy") or {}
+    keys_out = []
+    for k in rp.get("keys") or []:
+        if not isinstance(k, dict):
+            continue
+        keys_out.append({
+            "name": str(k.get("name") or ""),
+            "enabled": bool(k.get("enabled", True)),
+            "allowed_models": [str(m) for m in (k.get("allowed_models") or [])],
+            "rate_limit": int(k.get("rate_limit") or 0),
+            "token_set": _config_has_value(k.get("token")),
+        })
+    return JSONResponse({
+        "enabled": bool(rp.get("enabled")),
+        "keys": keys_out,
+    })
+
+
+@app.post("/api/raw_proxy/keys")
+async def api_raw_proxy_keys_modify(request: Request):
+    """Aktionen: add | update | toggle | delete | reveal.
+    'add' generiert den Token (secrets); anzeigen laesst er sich jederzeit per
+    'reveal' — nur durch denselben token-pflichtigen Admin-Endpunkt."""
+    _require_token(request)
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON-Objekt erwartet")
+    action = str(body.get("action") or "")
+    name = str(body.get("name") or "").strip()
+    needs_name = action in ("update", "toggle", "delete", "reveal")
+    if name and not _raw_key_name_ok(name):
+        raise HTTPException(status_code=400, detail="Key-Name nur [A-Za-z0-9._-], max 64 Zeichen")
+    if needs_name and not name:
+        raise HTTPException(status_code=400, detail="name erforderlich")
+    import secrets as _secrets
+    with _config_save_lock:
+        cfg = load_config()
+        cfg.pop("_config_dir", None)
+        rp = cfg.setdefault("raw_proxy", {})
+        keys = [dict(k) for k in (rp.get("keys") or []) if isinstance(k, dict)]
+        result: dict[str, Any] = {"ok": True}
+
+        if action == "add":
+            if not _raw_key_name_ok(name):
+                raise HTTPException(status_code=400, detail="Key-Name nur [A-Za-z0-9._-], max 64 Zeichen")
+            if any(str(k.get("name")) == name for k in keys):
+                raise HTTPException(status_code=409, detail="Key-Name existiert bereits")
+            token = _secrets.token_urlsafe(32)
+            keys.append({
+                "name": name,
+                "token": token,
+                "enabled": True,
+                "allowed_models": _parse_key_models(body.get("allowed_models")),
+                "rate_limit": _parse_key_rate(body.get("rate_limit")),
+            })
+            result["token"] = token
+        elif action == "update":
+            k = next((k for k in keys if str(k.get("name")) == name), None)
+            if not k:
+                raise HTTPException(status_code=404, detail="Key nicht gefunden")
+            k["allowed_models"] = _parse_key_models(body.get("allowed_models"))
+            k["rate_limit"] = _parse_key_rate(body.get("rate_limit"))
+            if "enabled" in body:
+                k["enabled"] = bool(body.get("enabled"))
+        elif action == "toggle":
+            k = next((k for k in keys if str(k.get("name")) == name), None)
+            if not k:
+                raise HTTPException(status_code=404, detail="Key nicht gefunden")
+            k["enabled"] = not bool(k.get("enabled", True))
+            result["enabled"] = k["enabled"]
+        elif action == "delete":
+            kept = [k for k in keys if str(k.get("name")) != name]
+            if len(kept) == len(keys):
+                raise HTTPException(status_code=404, detail="Key nicht gefunden")
+            keys = kept
+        elif action == "reveal":
+            k = next((k for k in keys if str(k.get("name")) == name), None)
+            if not k:
+                raise HTTPException(status_code=404, detail="Key nicht gefunden")
+            return JSONResponse({"ok": True, "token": str(k.get("token") or "")})
+        else:
+            raise HTTPException(status_code=400, detail=f"unbekannte action: {action!r}")
+        rp["keys"] = keys
+        save_config(cfg)
+    return JSONResponse(result)
 
 
 @app.get("/api/token")
@@ -4633,6 +4906,12 @@ async def nutzung_page(request: Request):
           <div id="table-type"><div class="empty-hint">Lade…</div></div>
         </div>
       </div>
+      <div id="rawkeys-section" style="display:none;margin-top:1.2em;">
+        <div class="usage-table">
+          <h3>Raw-Proxy nach Anwendung <span style="float:right;font-weight:normal;font-size:0.8em;color:var(--muted)">Einzelwerte addieren sich exakt zum Raw-Gesamt</span></h3>
+          <div id="table-rawkeys"></div>
+        </div>
+      </div>
       <div id="slot-cache-section" style="display:none;margin-top:1.5em;">
         <div class="usage-table">
           <h3>Slot Cache <span id="sc-stats-summary" style="float:right;font-weight:normal;font-size:0.85em;color:var(--muted)"></span></h3>
@@ -4891,6 +5170,20 @@ async def nutzung_page(request: Request):
               data.by_type,
               [{{key: "type", label: "Typ"}}, {{key: "seconds", label: "Zeit", fmt: "sec"}}, {{key: "requests", label: "Anfragen"}}]
             );
+            // Raw-Breakdown pro Anwendung (raw_proxy.keys): zeigen sobald ein
+            // Eintrag einen Key-Namen hat — key='' stammt nur aus Alt-CSVs.
+            var rks = (data.raw_keys || []).slice();
+            var hasKeyBreakdown = rks.some(function(r) {{ return !!r.key; }});
+            var rkSec = document.getElementById("rawkeys-section");
+            if (hasKeyBreakdown) {{
+              rkSec.style.display = "";
+              document.getElementById("table-rawkeys").innerHTML = buildTable(
+                rks.map(function(r) {{ return {{label: r.key || "(ohne Key)", requests: r.requests, seconds: r.seconds}}; }}),
+                [{{key: "label", label: "Anwendung"}}, {{key: "requests", label: "Anfragen"}}, {{key: "seconds", label: "Zeit", fmt: "sec"}}]
+              );
+            }} else {{
+              rkSec.style.display = "none";
+            }}
           }})
           .catch(function(e) {{
             document.getElementById("sum-time").textContent = "Fehler";
