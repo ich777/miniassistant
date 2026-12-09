@@ -295,9 +295,11 @@ def _parse_response(resp: dict[str, Any]) -> dict[str, Any]:
     content = msg.get("content") or ""
     thinking = ""
 
-    # Reasoning-Modelle (o1, o3, o4-mini) können reasoning_content haben
-    if msg.get("reasoning_content"):
-        thinking = msg["reasoning_content"]
+    # Reasoning-Modelle (o1, o3, o4-mini) können reasoning_content haben —
+    # manche Server (llama-swap/basalt-Varianten) liefern das Feld als "reasoning"
+    _rc = msg.get("reasoning_content") or msg.get("reasoning") or ""
+    if _rc:
+        thinking = _rc
 
     # Tool-Calls konvertieren
     tool_calls: list[dict[str, Any]] = []
