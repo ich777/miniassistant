@@ -976,6 +976,14 @@ func runChat(cfg Config, preload *Session) {
 		}
 		if len(cfg.LocalTools) > 0 {
 			payload["local_tools"] = cfg.LocalTools
+			// Client-System-Info an den Server senden, damit der LLM weiß,
+			// auf welchem System lokale Befehle ausgeführt werden
+			hostname, _ := os.Hostname()
+			payload["client_info"] = map[string]string{
+				"os":       runtime.GOOS,
+				"arch":     runtime.GOARCH,
+				"hostname": hostname,
+			}
 		}
 
 		data, _ := json.Marshal(payload)

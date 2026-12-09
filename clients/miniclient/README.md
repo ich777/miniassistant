@@ -168,6 +168,12 @@ Standardmäßig werden alle Tools serverseitig ausgeführt. Optional können `ex
 **Sicherheit:** Lokales `exec` führt Befehle direkt auf dem Client-System aus.
 Nur aktivieren, wenn du dem MiniAssistant-Server vertraust.
 
+**System-Erkennung:** Wenn lokale Tools aktiv sind, sendet der Client seine
+System-Informationen (OS, Architektur, Hostname) an den Server, damit der
+MiniAssistant die richtigen Befehle für dein System generiert (z.B. `brew` auf
+macOS statt `apt` auf Linux). Diese Nutzung wird in den Statistiken unter
+"Miniclient" getrennt ausgewiesen.
+
 ## Tastaturkürzel
 
 | Kürzel | Funktion |
