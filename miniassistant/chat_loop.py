@@ -769,6 +769,15 @@ def _collapse_repetition(text: str) -> str:
     return "\n".join(out).rstrip()
 
 
+def _append_thinking(total: str, add: str) -> str:
+    """Runden-Thinking mit Separator anhängen — ohne Trenner verkleben rundenweise
+    Thinking-Akkumulationen („…config.yaml.The configuration…")."""
+    add = (add or "").strip()
+    if not add:
+        return total
+    return f"{total}\n\n{add}" if total else add
+
+
 def _clean_response(content: str, thinking: str) -> tuple[str, str]:
     """Strip Thinking-Tags und Tool-Call-XML aus Content und Thinking.
     Einziger Aufruf nötig am Ende jedes Response-Pfads."""
@@ -4814,7 +4823,7 @@ def _run_subagent_anthropic(
                 break
         msg = r.get("message") or {}
         if msg.get("thinking"):
-            total_thinking += msg["thinking"]
+            total_thinking = _append_thinking(total_thinking, msg["thinking"])
         if msg.get("content"):
             _clean = _strip_tool_call_tags(msg["content"])
             if _clean.strip():
@@ -4972,7 +4981,7 @@ def _run_subagent_google(
                 break
         msg = r.get("message") or {}
         if msg.get("thinking"):
-            total_thinking += msg["thinking"]
+            total_thinking = _append_thinking(total_thinking, msg["thinking"])
         if msg.get("content"):
             _clean = _strip_tool_call_tags(msg["content"])
             if _clean.strip():
@@ -5528,7 +5537,7 @@ def _run_subagent_openai(
                 break
         msg = r.get("message") or {}
         if msg.get("thinking"):
-            total_thinking += msg["thinking"]
+            total_thinking = _append_thinking(total_thinking, msg["thinking"])
         if msg.get("content"):
             _clean = _strip_tool_call_tags(msg["content"])
             if _clean.strip():
@@ -5924,7 +5933,7 @@ def _run_subagent_with_tools(
                 break
         msg = r.get("message") or {}
         if msg.get("thinking"):
-            total_thinking += msg["thinking"]
+            total_thinking = _append_thinking(total_thinking, msg["thinking"])
         if msg.get("content"):
             _clean = _strip_tool_call_tags(msg["content"])
             if _clean.strip():
@@ -5983,7 +5992,7 @@ def _run_subagent_with_tools(
             )
             nudge_msg = nudge_r.get("message") or {}
             if nudge_msg.get("thinking"):
-                total_thinking += nudge_msg["thinking"]
+                total_thinking = _append_thinking(total_thinking, nudge_msg["thinking"])
             # Prüfen ob Nudge Tool-Calls enthält (1 Runde)
             nudge_tc = _extract_tool_calls(nudge_msg)
             if nudge_tc:
@@ -6026,7 +6035,7 @@ def _run_subagent_with_tools(
                     )
                     final_msg = final_r.get("message") or {}
                     if final_msg.get("thinking"):
-                        total_thinking += final_msg["thinking"]
+                        total_thinking = _append_thinking(total_thinking, final_msg["thinking"])
                     if final_msg.get("content"):
                         total_content += _strip_tool_call_tags(final_msg["content"])
                 except Exception:
@@ -6659,7 +6668,7 @@ def chat_round(
                     ))
                     rounds += 1
                     continue
-                total_thinking += (msg.get("thinking") or "")
+                total_thinking = _append_thinking(total_thinking, msg.get("thinking") or "")
                 _msg_content = msg.get("content") or ""
                 tool_calls = _extract_tool_calls(msg)
                 # Für Display (total_content): nur Content aus der finalen Runde (ohne Tool-Calls).
@@ -6892,7 +6901,7 @@ def chat_round(
                         timeout=_api_timeout,
                     )
                     wrapup_msg = wrapup_resp.get("message") or {}
-                    total_thinking += (wrapup_msg.get("thinking") or "")
+                    total_thinking = _append_thinking(total_thinking, wrapup_msg.get("thinking") or "")
                     # Ersetze bisherigen Content — XML-Tool-Call-Tags entfernen (Modell darf hier keine Tools mehr aufrufen)
                     wrapup_content, _ = _clean_response(
                         (wrapup_msg.get("content") or "").strip(),
@@ -6917,7 +6926,7 @@ def chat_round(
                         timeout=_api_timeout,
                     )
                     nudge_msg = nudge_resp.get("message") or {}
-                    total_thinking += (nudge_msg.get("thinking") or "")
+                    total_thinking = _append_thinking(total_thinking, nudge_msg.get("thinking") or "")
                     # Prüfen ob Nudge-Response Tool-Calls enthält (1 Runde)
                     nudge_tool_calls = _extract_tool_calls(nudge_msg)
                     if nudge_tool_calls:
@@ -6937,7 +6946,7 @@ def chat_round(
                                 timeout=_api_timeout,
                             )
                             final_msg = final_resp.get("message") or {}
-                            total_thinking += (final_msg.get("thinking") or "")
+                            total_thinking = _append_thinking(total_thinking, final_msg.get("thinking") or "")
                             _final_c = (final_msg.get("content") or "").strip()
                             if _final_c:
                                 _final_c = _strip_tool_call_tags(_final_c)
@@ -7659,7 +7668,7 @@ def chat_round_stream(
             rounds += 1
             continue
 
-        total_thinking += round_thinking
+        total_thinking = _append_thinking(total_thinking, round_thinking)
 
         # Tool-Calls: aus Zwischen-Chunks ODER Done-Chunk (Fallback) ODER Content-XML
         full_msg = last_response.get("message") or {}
@@ -7772,7 +7781,7 @@ def chat_round_stream(
                         options=options or None, timeout=_stream_timeout,
                     )
                     nudge_msg = nudge_resp.get("message") or {}
-                    total_thinking += (nudge_msg.get("thinking") or "")
+                    total_thinking = _append_thinking(total_thinking, nudge_msg.get("thinking") or "")
                     # Prüfen ob Nudge-Response Tool-Calls enthält (1 Runde)
                     nudge_tool_calls = _extract_tool_calls(nudge_msg)
                     if nudge_tool_calls:
@@ -7795,7 +7804,7 @@ def chat_round_stream(
                                 options=options or None, timeout=_stream_timeout,
                             )
                             final_msg = final_resp.get("message") or {}
-                            total_thinking += (final_msg.get("thinking") or "")
+                            total_thinking = _append_thinking(total_thinking, final_msg.get("thinking") or "")
                             _final_c = _strip_tool_call_tags((final_msg.get("content") or "").strip())
                             total_content += _final_c
                             msgs.append({"role": "assistant", "content": _final_c, "thinking": final_msg.get("thinking") or ""})
@@ -7828,7 +7837,7 @@ def chat_round_stream(
                         options=options or None, timeout=_stream_timeout,
                     )
                     hm_msg = hm_resp.get("message") or {}
-                    total_thinking += (hm_msg.get("thinking") or "")
+                    total_thinking = _append_thinking(total_thinking, hm_msg.get("thinking") or "")
                     _hm_c = _strip_tool_call_tags((hm_msg.get("content") or "").strip())
                     if _hm_c:
                         total_content += _hm_c
@@ -8135,7 +8144,7 @@ def chat_round_stream(
                 timeout=_stream_timeout,
             )
             wrapup_msg = wrapup_resp.get("message") or {}
-            total_thinking += (wrapup_msg.get("thinking") or "")
+            total_thinking = _append_thinking(total_thinking, wrapup_msg.get("thinking") or "")
             # XML-Tool-Call-Tags entfernen (Modell darf hier keine Tools mehr aufrufen)
             wrapup_content, _ = _clean_response(
                 (wrapup_msg.get("content") or "").strip(),
@@ -8158,7 +8167,7 @@ def chat_round_stream(
                 options=options or None, timeout=_stream_timeout,
             )
             nudge_msg = nudge_resp.get("message") or {}
-            total_thinking += (nudge_msg.get("thinking") or "")
+            total_thinking = _append_thinking(total_thinking, nudge_msg.get("thinking") or "")
             # Prüfen ob Nudge-Response Tool-Calls enthält
             nudge_tool_calls = _extract_tool_calls(nudge_msg)
             if nudge_tool_calls:
