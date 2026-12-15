@@ -182,6 +182,12 @@ def _convert_messages(
                 "role": "assistant",
                 "content": msg.get("content") or "",
             }
+            # Thinking als reasoning_content zurücksenden (preserve_thinking):
+            # Reasoning-Modelle (Qwen etc.) erwarten ihr eigenes Reasoning im
+            # Verlauf. Fehlt es, imitieren sie Planungs-Text als normalen Content.
+            _rc_hist = msg.get("thinking") or ""
+            if _rc_hist:
+                out_msg["reasoning_content"] = _rc_hist
             # Tool-Calls durchreichen wenn vorhanden
             tool_calls = msg.get("tool_calls")
             if tool_calls:
@@ -416,9 +422,11 @@ def api_chat(
     if thinking:
         if max_tokens <= 4096 and not (options and (options.get("max_tokens") or options.get("num_predict"))):
             max_tokens = 32768
-        # reasoning_effort: low/medium/high
-        effort = thinking if isinstance(thinking, str) else "medium"
-        body["reasoning_effort"] = effort
+        # reasoning_effort nur wenn explizit als String konfiguriert (think: "high").
+        # Hartcodiertes "medium" ist für offene Modelle (z.B. Qwen: off/low/high/xhigh)
+        # ungültig und drosselt das Thinking → Planungs-Text leakt in den Content.
+        if isinstance(thinking, str):
+            body["reasoning_effort"] = thinking
         # Sicherstellen dass max_completion_tokens gesetzt ist (auch für ältere Reasoning-Modelle)
         if not _use_mct:
             body.pop("max_tokens", None)
@@ -524,8 +532,8 @@ def api_chat_stream(
         # Reasoning models verbraten Thinking-Token — Default zu klein → kein Content
         if max_tokens <= 4096 and not (options and (options.get("max_tokens") or options.get("num_predict"))):
             max_tokens = 32768
-        effort = thinking if isinstance(thinking, str) else "medium"
-        body["reasoning_effort"] = effort
+        if isinstance(thinking, str):  # reasoning_effort nur bei expliziter Konfiguration
+            body["reasoning_effort"] = thinking
         if not _use_mct:
             body.pop("max_tokens", None)
             body["max_completion_tokens"] = max_tokens

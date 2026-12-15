@@ -2293,10 +2293,10 @@ def _validate_provider_config(merged: dict) -> str | None:
         unknown_prov = set(prov_cfg.keys()) - _VALID_PROVIDER_KEYS
         if unknown_prov:
             return f"Provider '{prov_name}' has unknown keys: {', '.join(sorted(unknown_prov))}. Valid: {', '.join(sorted(_VALID_PROVIDER_KEYS))}"
-        # think muss bool oder null sein, keine Zahl
+        # think muss bool, null oder String (reasoning_effort) sein, keine Zahl
         think_val = prov_cfg.get("think")
-        if think_val is not None and not isinstance(think_val, bool):
-            return f"Provider '{prov_name}': 'think' must be true, false, or null — got {think_val!r}"
+        if think_val is not None and not isinstance(think_val, (bool, str)):
+            return f"Provider '{prov_name}': 'think' must be true, false, null, or a reasoning-effort string (e.g. 'high') — got {think_val!r}"
         # options: nur bekannte Keys
         opts = prov_cfg.get("options")
         if isinstance(opts, dict):
@@ -2344,10 +2344,10 @@ def _validate_provider_config(merged: dict) -> str | None:
                 if unknown_mopts:
                     return (f"Provider '{prov_name}'.model_options.'{model_key}' has unknown options: {', '.join(sorted(unknown_mopts))}. "
                             f"Valid: {', '.join(sorted(_VALID_OLLAMA_OPTIONS))}")
-                # think in model_options muss bool oder null sein
+                # think in model_options muss bool, null oder String (reasoning_effort) sein
                 mthink = model_opts.get("think")
-                if mthink is not None and not isinstance(mthink, bool):
-                    return f"Provider '{prov_name}'.model_options.'{model_key}'.think must be true, false, or null — got {mthink!r}"
+                if mthink is not None and not isinstance(mthink, (bool, str)):
+                    return f"Provider '{prov_name}'.model_options.'{model_key}'.think must be true, false, null, or a reasoning-effort string (e.g. 'high') — got {mthink!r}"
         # models-Block validieren
         models_block = prov_cfg.get("models")
         if isinstance(models_block, dict):
@@ -6730,9 +6730,13 @@ def chat_round(
 
                 # Wenn Tool-Calls aus Thinking extrahiert wurden und Content leer ist,
                 # Thinking als Content verwenden (damit Modell in nächster Runde seinen
-                # eigenen Tool-Call sieht und die tool_response versteht)
+                # eigenen Tool-Call sieht und die tool_response versteht).
+                # NICHT bei OpenAI-kompatiblen Providern — denen wird Thinking als
+                # reasoning_content zurückgeschickt; als Content dupliziert es sonst
+                # und kontaminiert die History (Modell imitiert Thinking als Antworttext).
                 _hist_content = msg.get("content") or ""
-                if not _hist_content.strip() and tool_calls and (msg.get("thinking") or ""):
+                if (not _hist_content.strip() and tool_calls and (msg.get("thinking") or "")
+                        and get_provider_type(config, try_model) not in ("openai", "deepseek", "openai-compat")):
                     _hist_content = msg["thinking"]
                 msgs.append({
                     "role": "assistant",
@@ -7496,11 +7500,12 @@ def chat_round_stream(
                                 _log.warning("Doom-loop detected in content: %s", _loop_reason)
                                 yield {"type": "status", "message": f"⚠️ Doom-Loop erkannt im Content: {_loop_reason} — breche ab"}
                                 break
+                            _tc_stream_buf += msg["content"]
                             # <details type="reasoning"> aus Display-Buffer entfernen:
                             # llama-swap dupliziert thinking als <details>-Blöcke im content-Feld
-                            # (zusätzlich zu reasoning_content). Für Display und History nicht nötig.
-                            _chunk_display = _re.sub(r'<details[^>]*>.*?</details>', '', msg["content"], flags=_re.DOTALL)
-                            _tc_stream_buf += _chunk_display
+                            # (zusätzlich zu reasoning_content). Strip auf dem Puffer, nicht pro
+                            # Chunk — Blöcke über mehrere Deltas würden sonst durchrutschen.
+                            _tc_stream_buf = _re.sub(r'<details[^>]*>.*?</details>', '', _tc_stream_buf, flags=_re.DOTALL)
                             # Vollständige Tool-Call-Blöcke strippen
                             _tc_stream_buf = _re.sub(r'<tool_call>.*?</tool_call>', '', _tc_stream_buf, flags=_re.DOTALL)
                             _tc_stream_buf = _re.sub(r'<tools>.*?</tools>', '', _tc_stream_buf, flags=_re.DOTALL)
@@ -7513,6 +7518,10 @@ def chat_round_stream(
                             _tc_open3_m = _re.search(r'<function=', _tc_stream_buf)
                             _tc_open3 = _tc_open3_m.start() if _tc_open3_m else -1
                             _tc_opens = [i for i in (_tc_open1, _tc_open2, _tc_open3) if i != -1]
+                            # Offenes <details>-Block (ohne schließendes Tag im Puffer) zurückhalten
+                            _tc_open4_m = _re.search(r'<details(?![^<]*</details>)', _tc_stream_buf)
+                            if _tc_open4_m:
+                                _tc_opens.append(_tc_open4_m.start())
                             for _st in ("exec", "web_search", "read_url", "check_url"):
                                 _m4 = _re.search(rf'<{_st}[\s>/]|<{_st}$', _tc_stream_buf)
                                 if _m4:
@@ -7526,7 +7535,7 @@ def chat_round_stream(
                                 # Kein offener Tag — aber Puffer könnte mit partiellem Tag-Anfang enden
                                 _emit = _tc_stream_buf
                                 _tc_stream_buf = ""
-                                for _tc_tag in ("<tool_call>", "<tools>", "<function=", "<exec>", "<web_search>", "<read_url>", "<check_url>"):
+                                for _tc_tag in ("<tool_call>", "<tools>", "<function=", "<exec>", "<web_search>", "<read_url>", "<check_url>", "<details"):
                                     for _tci in range(min(len(_tc_tag) - 1, len(_emit)), 0, -1):
                                         if _emit.endswith(_tc_tag[:_tci]):
                                             _tc_stream_buf = _emit[-_tci:]
@@ -7556,6 +7565,8 @@ def chat_round_stream(
                     # Stream-Buffer flushen (unvollständige/falsche Tag-Anfänge)
                     if _tc_stream_buf:
                         _flush = _strip_tool_call_tags(_tc_stream_buf)
+                        # Abgebrochenes <details>-Reasoning-Block am Stream-Ende nicht ausgeben
+                        _flush = _re.sub(r'<details[^>]*>.*', '', _flush, flags=_re.DOTALL).strip()
                         if _flush:
                             round_content += _flush
                             yield {"type": "content", "delta": _flush}
@@ -7895,9 +7906,11 @@ def chat_round_stream(
         ]
         yield {"type": "tool_call", "tools": _tool_names}
         # Wenn Tool-Calls aus Thinking extrahiert und Content leer: Thinking als Content
+        # (nur bei Providern ohne reasoning_content-Rückgabe, sonst History-Kontamination)
         _hist_s_content = history_content or full_msg.get("content") or ""
         _hist_s_thinking = round_thinking or full_msg.get("thinking") or ""
-        if not _hist_s_content.strip() and tool_calls and _hist_s_thinking:
+        if (not _hist_s_content.strip() and tool_calls and _hist_s_thinking
+                and get_provider_type(config, try_model) not in ("openai", "deepseek", "openai-compat")):
             _hist_s_content = _hist_s_thinking
         msgs.append({
             "role": "assistant",

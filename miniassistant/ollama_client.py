@@ -342,9 +342,10 @@ def get_num_ctx_for_model(config: dict[str, Any], model_name: str) -> int:
     return 32768
 
 
-def get_think_for_model(config: dict[str, Any], model_name: str) -> bool | None:
+def get_think_for_model(config: dict[str, Any], model_name: str) -> bool | str | None:
     """Think-Modus für ein Modell: model_options[model].think überschreibt Provider.think. None = nicht gesetzt.
-    Bei think=True wird zusätzlich geprüft ob das Modell Thinking unterstützt."""
+    think=True → Thinking an. String (z.B. "high") → zusätzlich reasoning_effort für OpenAI-kompatible Provider.
+    Bei aktiviertem Thinking wird zusätzlich geprüft ob das Modell Thinking unterstützt."""
     # Erst aus model_options lesen (think dort wurde schon aus options entfernt, direkt aus model_options holen)
     prov, clean = get_provider_config(config, model_name)
     per_model = prov.get("model_options") or {}
@@ -360,11 +361,13 @@ def get_think_for_model(config: dict[str, Any], model_name: str) -> bool | None:
     if val is False:
         # Explizit deaktiviert → immer senden (z.B. für deepseek-r1)
         return False
-    # think=True: nur senden wenn Modell Thinking unterstützt
+    # think=True/String: nur senden wenn Modell Thinking unterstützt
     base_url = prov.get("base_url", "http://127.0.0.1:11434")
     api_name = clean or model_name
     if not model_supports_thinking(base_url, api_name):
         return None
+    if isinstance(val, str) and val.strip():
+        return val.strip().lower()
     return True
 
 
@@ -1153,7 +1156,7 @@ def _chat_body(
     if opts:
         body["options"] = opts
     if think is not None:
-        body["think"] = think
+        body["think"] = bool(think)  # Ollama akzeptiert nur bool — String-Effort (OpenAI-only) hier normalisieren
     # Tools nur mitschicken wenn nicht leer – Modelle ohne Tool-Support (z. B. DeepSeek-R1) liefern sonst 400
     if tools:
         body["tools"] = tools
