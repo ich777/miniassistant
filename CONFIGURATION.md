@@ -55,7 +55,7 @@ Jeder Anbieter wird unter `providers.<name>` konfiguriert. Das Feld `type` besti
 | `api_key` | string | nein | (keins) | API-Key für authentifizierte Endpoints (Ollama Online, Google Gemini, OpenAI, DeepSeek, Anthropic API). Wird in der WebUI maskiert. |
 | `base_url` | string | nein | `http://127.0.0.1:11434` | API-Endpoint (Host + Port). Bei `google`: Default `https://generativelanguage.googleapis.com`. Bei `openai`: Default `https://api.openai.com`. Bei `deepseek`: Default `https://api.deepseek.com`. Bei `anthropic`: Default `https://api.anthropic.com`. Bei `claude-code`: nicht nötig. |
 | `num_ctx` | integer | nein | (Ollama-Default) | Kontextlänge in Tokens (global). Pro Modell siehe `model_options`. |
-| `think` | boolean/string | nein | (nicht gesetzt) | **Reasoning/Thinking:** `true` aktiviert, **`false` deaktiviert** (von Ollama unterstützt). Manche Modelle unterstützen `"low"`/`"medium"`/`"high"`. Ohne Angabe entscheidet das Modell. |
+| `think` | boolean/string | nein | (nicht gesetzt) | **Reasoning/Thinking:** `true` aktiviert, **`false` deaktiviert** (von Ollama unterstützt). String (`"low"`/`"medium"`/`"high"`, bei offenen Modellen z. B. Qwen auch `"off"`/`"xhigh"`) setzt `reasoning_effort` explizit für OpenAI-kompatible Provider – bei `true` wird kein `reasoning_effort` gesendet (Backend-Default). Ohne Angabe entscheidet das Modell. |
 | `options` | Objekt | nein | `{}` | Globale [Ollama ModelOptions](https://docs.ollama.com/api/chat#modeloptions); werden mit `model_options[Modell]` überschrieben. |
 | `model_options` | Objekt | nein | `{}` | **Optionen pro Modell** (Modellname → Optionen). Überschreibt die globalen `options` bzw. `num_ctx` für dieses Modell. Z. B. `qwen3:14b: { num_ctx: 32768 }`. |
 
@@ -578,6 +578,7 @@ Am einfachsten ueber die **Web-UI unter `/rooms`** konfigurierbar (Zahnrad-Butto
 | `user_daily_limit` | 0–100000 | 0 | **Nachrichten pro User pro Tag** (0 = unbegrenzt). Drueber wird verworfen; ein Hinweis pro User/Tag, danach still. Zaehler in-memory: Reset um Mitternacht und bei Neustart. |
 | `user_daily_limit_warn` | 0–100 | 0 | Wenn ≤ N Nachrichten uebrig: Bot sagt dem User in dessen Sprache, wie viele noch (0 = keine Warnung). |
 | `docs_in_sandbox` | bool | false | Agent-Doku read-only nach `/docs/` mounten. |
+| `mid_task_inject` | bool | true | Nachrichten bei beschaeftigtem Bot in die laufende Aufgabe injizieren statt sie abzulehnen. Im Group-Mode steuert nur der Auftraggeber direkt (`steer`), andere Nutzer werden eingereiht (`queue`). Global-Abschaltung: `mid_task_inject: false` (Top-Level). |
 | `search_chat_history_max` | 10–500 | 200 | Scan-Limit fuer `search_chat_history`. |
 | `model_switch` / `models_allow` / `model` | — | aus | `/model`-Wechsel im Raum erlauben + Allowlist + Raum-Modell. |
 
@@ -684,8 +685,10 @@ server:
 # Raw OpenAI Proxy (optional, deaktiviert wenn nicht gesetzt)
 raw_proxy:
   enabled: true
-  token: "dein-geheimes-token"   # Optional: wird automatisch generiert wenn fehlt
   rate_limit: 100                # req/min (default 100; 0 = deaktiviert)
+  keys:                          # Zugang nur ueber Sub-Keys (Details: Abschnitt 10b)
+    - name: meine-app
+      token: "dein-geheimes-token"
 
 agent_dir: ~/.config/miniassistant/agent
 ```
@@ -731,8 +734,10 @@ server:
 # Raw OpenAI Proxy (optional)
 raw_proxy:
   enabled: true
-  token: "raw-proxy-token"   # Optional: separates Token fuer /raw/v1/
   rate_limit: 200            # req/min (default 100; 0 = deaktiviert)
+  keys:                      # Zugang nur ueber Sub-Keys
+    - name: coding-tool
+      token: "raw-proxy-key-1"
 
 agent_dir: /opt/miniassistant/agent
 workspace: /home/user/projekte
@@ -803,17 +808,54 @@ Der `raw_proxy` Endpunkt (`/raw/v1/`) leitet Requests **direkt** an die konfigur
 ```yaml
 raw_proxy:
   enabled: true        # Proxy aktivieren (default: false)
-  token: "xyz"         # Optional: Token fuer Auth (wie server.token)
-  rate_limit: 100      # Requests pro Minute (default: 100; 0 = deaktiviert)
-  allowed_models:      # Optional: Whitelist erlaubter Modelle (leer = alle)
-    - qwen3-35b-a3b    # Suffix-Match: trifft auch "llama-swap/qwen3-35b-a3b"
-    - openai/gpt-4o    # Exakter Match mit Provider-Prefix moeglich
+  rate_limit: 100      # Requests pro Minute pro IP (default: 100; 0 = deaktiviert)
+  keys:                # Sub-Keys ("Anwendungen") — der einzige Zugang zu /raw/v1/
+    - name: mc-plugin          # [A-Za-z0-9._-], max 64, eindeutig (steht in Logs/Statistik)
+      token: "key-a"           # Pflicht; Eintraege ohne Token werden verworfen
+      enabled: true            # false = Key abgelehnt (401), Token bleibt erhalten
+      allowed_models:          # Beschraenkung NUR fuer diesen Key (leer = alle Modelle)
+        - qwen3-35b-a3b
+      rate_limit: 60           # req/min pro Key (0 = aus); useful hinter Reverse-Proxy,
+                               # weil dort alle Clients sich die IP-Budget teilen
+    - name: coding-tool
+      token: "key-b"
 ```
 
-Wenn `allowed_models` leer oder nicht gesetzt ist, sind alle Modelle erlaubt. Mit Eintraegen gilt:
+Auth gibt es **nur** ueber `keys`: jeder Client (Minecraft-Plugin, Coding-Tool, …)
+bekommt einen eigenen Key mit Allowlist und Limit. Ohne einen einzigen Key mit
+Token liefert `/raw/v1/` 503; fehlender oder falscher Token wird mit identischer
+401 beantwortet (nicht unterscheidbar, ob ein Key existiert aber deaktiviert ist).
+Felder `token` und `allowed_models` direkt unter `raw_proxy` gibt es nicht mehr —
+alte Werte in der Config werden ignoriert und beim naechsten Speichern entfernt.
+
+Die Key-Allowlist (`keys[*].allowed_models`) ist leer oder nicht gesetzt => alle
+Modelle erlaubt. Mit Eintraegen gilt:
 - `GET /raw/v1/models` gibt nur erlaubte Modelle zurueck
 - `POST /raw/v1/chat/completions` gibt 403 fuer nicht erlaubte Modelle
 - Matching per Suffix: `qwen3-35b-a3b` trifft `llama-swap/qwen3-35b-a3b`
+
+### Verwaltung (Web-UI)
+
+In **Konfiguration → Sektion „Raw-Proxy (/raw/v1)"** gibt es den Unterbereich
+**„Sub-Keys (Anwendungen)"**: Keys anlegen (Token wird serverseitig generiert),
+aktivieren/deaktivieren, Allowlist + Rate-Limit bearbeiten und loeschen. Pro Key
+zeigt ein eigenes Feld mit Augen-Symbol den Token (Ein-/Ausblenden); der Wert
+wird erst bei Klick auf das Auge vom Server geholt (token-pflichtiger
+Admin-Endpunkt) und steht nie ungefragt im HTML. Aenderungen an Sub-Keys sind
+sofort wirksam (eigener Endpunkt, nicht Teil des Form-Save) — so koennen sie
+beim Form-Save nie verlorengehen; Token-Werte im Form-Editor werden maskiert und
+beim Speichern anhand des Key-Namens aus dem Original restauriert.
+
+CLI: `miniassistant token --raw-proxy` (Keys anzeigen),
+`miniassistant token --raw-proxy --regenerate` (neuen Key anlegen, Token
+einmalig sichtbar).
+
+### Nutzungsstatistik
+
+Raw-Aufrufe bleiben komplett im Scope **Raw** (Raw-Karte auf `/nutzung` unveraendert).
+Zusaetzlich fuehrt `usage.csv` eine Spalte `key` mit dem Key-Namen; die Seite
+zeigt unten die Tabelle **„Raw-Proxy nach Anwendung"** — die Einzelwerte
+addieren sich exakt auf den Raw-Gesamtwert.
 
 ### Endpunkte
 
@@ -830,19 +872,19 @@ Wenn `allowed_models` leer oder nicht gesetzt ist, sind alle Modelle erlaubt. Mi
 | Agent-Context | Ja (SOUL, IDENTITY, Memory) | Nein |
 | System-Prompt | Ja | Nein |
 | Provider-Auswahl | Automatisch (Default-Provider) | Explizit (`provider/model`) |
-| Auth | `server.token` (auto-generated) | `raw_proxy.token` (auto-generated wenn enabled) |
-| Rate Limit | `server.rate_limit` | `raw_proxy.rate_limit` |
+| Auth | `server.token` (auto-generated) | `raw_proxy.keys[*].token` (Sub-Keys) |
+| Rate Limit | `server.rate_limit` pro IP | `raw_proxy.rate_limit` pro IP + `keys[*].rate_limit` pro Key |
 
 ### Beispiel
 
 ```bash
 # Modelle auflisten
 curl http://localhost:8765/raw/v1/models \
-  -H "Authorization: Bearer raw_proxy.token"
+  -H "Authorization: Bearer <token-eines-sub-keys>"
 
 # Chat-Completion (Modell muss provider/model Format haben)
 curl http://localhost:8765/raw/v1/chat/completions \
-  -H "Authorization: Bearer raw_proxy.token" \
+  -H "Authorization: Bearer <token-eines-sub-keys>" \
   -H "Content-Type: application/json" \
   -d '{"model": "llama-swap/qwen3.5-122b-a10b", "messages": [{"role": "user", "content": "Hallo"}]}'
 ```
@@ -1268,7 +1310,8 @@ Listet alle verfügbaren Modelle über `GET /v1/models` auf.
 
 Wenn `think: true` im Provider oder `model_options` gesetzt ist, wird **Reasoning** aktiviert:
 - Nur bei o1, o3, o4-mini unterstützt
-- `reasoning_effort`: `low`/`medium`/`high` (Default: `medium`)
+- `think` als String (`low`/`medium`/`high`, offene Modelle wie Qwen auch `off`/`xhigh`) sendet `reasoning_effort` explizit. Bei `think: true` wird **kein** `reasoning_effort` gesendet – das Backend entscheidet den Default.
+- Thinking früherer Runden wird als `reasoning_content` in den Verlauf zurückgeschrieben (Reasoning-Modelle erwarten das, sonst imitieren sie Thinking als Antworttext)
 - Die Reasoning-Ausgabe wird im Agent-Log protokolliert (als `reasoning_content`)
 
 ### Vision
@@ -1555,12 +1598,29 @@ mcp_servers:
 | `command` | Executable/Script (lokal) oder leer für remote | — |
 | `args` | Argumente als Liste (lokal) | `[]` |
 | `url` | Remote-URL (Streamable HTTP) oder leer für lokal | — |
+| `bearer_token` | Bearer-Token für Auth (wird als `Authorization: Bearer …` gesendet) | — |
+| `headers` | Beliebige HTTP-Header als Dict (nur Raw-YAML, z. B. API-Keys) | `{}` |
 | `enabled` | Server aktivieren/deaktivieren | `true` |
 | `expose_to_agent` | Dem Assistenten als Tools anzeigen (mit Context) | `true` |
+| `expose_to_groups` | Server in Group-Räumen (Multi-User) zulassen | `false` |
 | `timeout` | Timeout pro Tool-Aufruf in Sekunden | `60` |
 
 **Lokaler Server (stdio):** `command` + `args` setzen, `url` leer lassen.
-**Remote-Server (Streamable HTTP):** `url` setzen, `command` leer lassen.
+**Remote-Server (Streamable HTTP):** `url` setzen, `command` leer lassen. Auth optional über `bearer_token` oder `headers`.
+
+**Beispiel: Home Assistant MCP-Server**
+
+Der `mcp_server`-Integration in Home Assistant (Settings → System → AI → Model Context Protocol) ist nicht unauthenticated – sie verlangt einen Login. Für MiniAssistant einen Long-Lived Access Token erzeugen (Profil → Sicherheit → Langlebige Access Tokens) und die Individual-URL für "Gerätesteuerung" verwenden:
+
+```yaml
+mcp_servers:
+  homeassistant:
+    url: "http://homeassistant.local:8123/api/mcp/assist"
+    bearer_token: "eyJhbGciOi…"
+    enabled: true
+    expose_to_agent: true
+```
+
 
 **"Mit Context" vs. "Raw" (expose_to_agent):**
 
@@ -1583,9 +1643,12 @@ Nach der Konfiguration kann der Assistent PDF-Operationen wie Text-Extraktion, S
 
 **Hinweise:**
 
-- MCP-Server werden bei Bedarf automatisch gestartet (beim ersten Tool-Aufruf oder Tool-Discovery).
-- Server-Prozesse laufen persistent im Hintergrund und werden bei MiniAssistant-Beendigung sauber gestoppt.
+- MCP-Server werden bei Bedarf automatisch verbunden (beim ersten Tool-Aufruf oder Tool-Discovery).
+- Verbindungen werden pro Aufruf aufgebaut und danach sauber geschlossen (lokale Server-Prozesse starten dabei neu).
+- Server-Namen dürfen **keine Unterstriche** enthalten (Tool-Namen werden als `mcp_<server>_<tool>` gebaut und zurückgeparst).
 - Jeder Server erhält einen eindeutigen Namen, der im Tool-Namen vorkommt (`mcp_pdfcraft_text_extract`).
+- Die Tool-Schemas der MCP-Server werden **immer** mitgeschickt – auch bei `lazy_tools: true` bzw. `schedule_lazy_tools: true`. Grammar-constrained Server (llama.cpp, vLLM) können beim Tool-Call nur Namen ausgeben, die im Request standen; ein nur im Prompt genanntes MCP-Tool ist dort technisch nicht aufrufbar und das Modell weicht dann auf `invoke_model` aus.
+- Group-Mode (Multi-User) ist **zweifach gesperrt**: erst `expose_to_groups: true` pro Server (Owner-Gate, Default `false`), dann muss der Raum das Tool in `tools_allow` nennen (`mcp_homeassistant` für einen Server oder der volle Tool-Name). Fehlt eines von beiden, sieht der Raum weder die Schemas noch führt `_run_tool` den Call aus.
 
 ---
 
@@ -1765,6 +1828,7 @@ Pro Request lässt sich Strength zusätzlich via Tool-Parameter `strength` bzw. 
 
 | Key | Typ | Default | Beschreibung |
 |-----|-----|---------|-------------|
+| `image_edit_model` | string | — | Bevorzugtes Edit-Modell (z. B. `"llama-swap/flux.2-klein"`). Muss ein Eintrag der `image_generation:`-Liste sein (sonst Fallback auf erstes Listenelement). Wird bei Bild-Edits (`image_path` gesetzt) hart erzwungen — auch wenn der Agent ein anderes Bildmodell explizit nennt (Vision-Analysen und vom User im Chat genannten Modellen bleiben ausgenommen). |
 | `image_edit_strength` | float | `1.0` | Denoise-Stärke beim Edit (0–1). Global / Provider / `model_options`. |
 | `image_edit_max_edge` | integer | `2048` | Längste Kante der Quelle wird beim Edit darauf gecappt (verhindert OOM bei 4K-Quellen). |
 
