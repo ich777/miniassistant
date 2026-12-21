@@ -566,3 +566,66 @@ async def completions(request: Request):
         raise HTTPException(status_code=e.response.status_code, detail=e.response.text)
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
+
+
+# ---------------------------------------------------------------------------
+#  POST /raw/v1/embeddings
+# ---------------------------------------------------------------------------
+
+@router.post("/embeddings")
+async def embeddings(request: Request):
+    """Leitet Embedding-Requests direkt an den Provider weiter (Paperless-RAG)."""
+    key_entry = _authenticate(request)
+    _check_key_rate(key_entry)
+
+    config = load_config()
+    raw_cfg = config.get("raw_proxy") or {}
+
+    if not raw_cfg.get("enabled", False):
+        raise HTTPException(status_code=404, detail="Raw proxy not enabled")
+
+    body = await request.json()
+    model = body.get("model", "")
+
+    if not model:
+        raise HTTPException(status_code=400, detail="model parameter required")
+
+    if not _is_model_allowed(key_entry, model):
+        raise HTTPException(status_code=403, detail=f"Model not allowed via raw proxy: {model}")
+
+    prov_name, prov_cfg = _get_provider_for_model(config, model)
+    if not prov_cfg:
+        raise HTTPException(status_code=400, detail=f"No provider found for model: {model}")
+
+    base_url, api_key = _get_provider_url_and_key(prov_cfg)
+    _b = base_url.rstrip("/")
+    url = f"{_b}/embeddings" if _b.endswith("/v1") else f"{_b}/v1/embeddings"
+
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    # Embeddings sind potenziell groß (Batch-Input), längeres Read-Timeout als bei completions
+    _timeout = httpx.Timeout(connect=30.0, read=300.0, write=60.0, pool=60.0)
+
+    aliases = (prov_cfg.get("models") or {}).get("aliases") or {}
+    resolved_model = aliases.get(model, model)
+    if "/" in resolved_model:
+        resolved_model = resolved_model.split("/", 1)[-1]
+    body = {**body, "model": resolved_model}
+
+    from miniassistant.web.app import _chat_executor
+    _t0 = time.monotonic()
+    try:
+        loop = asyncio.get_event_loop()
+        r = await loop.run_in_executor(
+            _chat_executor,
+            lambda: httpx.post(url, headers=headers, json=body, timeout=_timeout),
+        )
+        r.raise_for_status()
+        _record_usage(config, resolved_model, "raw", _t0, str(key_entry.get("name") or ""))
+        return JSONResponse(r.json())
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(status_code=e.response.status_code, detail=e.response.text)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=str(e))
