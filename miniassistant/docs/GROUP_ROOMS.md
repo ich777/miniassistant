@@ -23,7 +23,7 @@ WebUI: `/rooms` → gear button next to "Verlassen" → detail row.
 |-------|-------|---------|
 | `context` | `agent` \| `group` | `agent` for ≤2 members, `group` for >2 |
 | `language` | `auto`, `de`, `en`, `fr`, `es`, `it`, `nl`, `pt` | `auto` |
-| `tools_allow` | subset of `GROUP_ALLOWED_TOOLS` | see Auto-Defaults below |
+| `tools_allow` | subset of `GROUP_ALLOWED_TOOLS`, plus MCP entries (`mcp_<server>` = all tools of that server, or exact `mcp_<server>_<tool>`) | see Auto-Defaults below |
 | `workspace_subdir` | filesystem-safe name | derived from room/channel ID |
 | `auto_context_count` | 0–20 | 3 (0 = off) |
 | `auto_context_max_chars` | 20–500 | 200 |
@@ -112,6 +112,23 @@ NOT available in group mode (hard-blocked even if mistakenly added):
 Filter happens in two layers:
 1. `get_tools_schema(config, allow=tools_allow)` — model sees only allowed tools.
 2. `_run_tool` hard-reject — even if model hallucinates a name.
+
+### MCP tools in group rooms
+
+MCP tools (`mcp_<server>_<tool>`) have dynamic names and are NOT part of `GROUP_ALLOWED_TOOLS`.
+Two gates must both be open (default: fully closed):
+1. **Owner gate (per server):** `mcp_servers.<name>.expose_to_groups: true` in config.yaml
+   (WebUI: MCP server settings). Without it the server's tools are invisible AND blocked in
+   every group room.
+2. **Room gate (per room):** the room must list the tools in `tools_allow` — either the server
+   prefix `mcp_<server>` (all tools of that server) or exact names `mcp_<server>_<tool>`
+   (single tools). WebUI: `/rooms` → ⚙ shows one checkbox per owner-released MCP server
+   (e.g. `mcp_homeassistant`); checking it stores the server prefix and allows ALL tools of
+   that server in the room. Exact per-tool names are not shown in the UI — set them in raw
+   YAML if you need single-tool granularity.
+
+Both gates are enforced at schema level (`ollama_client.get_tools_schema`) and again at
+dispatch level (`_run_tool` hard-reject with an explicit error message).
 
 ## Communication boundary — HARD RULE
 
