@@ -147,8 +147,9 @@ def aggregate(entries: list[dict], group_by: str = "day") -> dict:
     total_s = sum(e["seconds"] for e in entries)
     total_n = len(entries)
 
-    # --- by_time (mit group/raw-split) ---
+    # --- by_time (mit group/raw-split, raw zusätzlich pro Anwendung/Key) ---
     time_buckets: dict[str, dict] = defaultdict(lambda: {"seconds": 0.0, "requests": 0, "group_seconds": 0.0, "group_requests": 0, "raw_seconds": 0.0, "raw_requests": 0})
+    raw_sec_by_time: dict[str, dict[str, float]] = defaultdict(dict)
     for e in entries:
         ts: datetime = e["ts"]
         if group_by == "hour":
@@ -167,8 +168,13 @@ def aggregate(entries: list[dict], group_by: str = "day") -> dict:
         elif e.get("scope") == "raw":
             tb["raw_seconds"] += e["seconds"]
             tb["raw_requests"] += 1
+            rk = e.get("key") or ""
+            raw_sec_by_time[key][rk] = raw_sec_by_time[key].get(rk, 0.0) + e["seconds"]
 
-    by_time = [{"label": k, **v} for k, v in sorted(time_buckets.items())]
+    by_time = [
+        {"label": k, **v, "raw_keys_sec": {kk: round(vv, 2) for kk, vv in raw_sec_by_time[k].items()}}
+        for k, v in sorted(time_buckets.items())
+    ]
 
     # --- by_model (mit group/raw-split) ---
     model_buckets: dict[str, dict] = defaultdict(lambda: {"seconds": 0.0, "requests": 0, "group_seconds": 0.0, "group_requests": 0, "raw_seconds": 0.0, "raw_requests": 0})

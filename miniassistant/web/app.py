@@ -5008,6 +5008,35 @@ async def nutzung_page(request: Request):
         return h + "h " + m + "m";
       }}
 
+      // Farben fuer Raw-Anwendungen: Golden-Angle-Farbverteilung auf die alpha-
+      // betisch sortierten Anwendungs-Namen — garantiert maximale Farbdistanz auch
+      // bei vielen Anwendungen (keine Kollisionen wie in einer kleinen Palette).
+      // Map wird pro Laden aus data.raw_keys gebaut und ist fuer Tabelle und
+      // Chart identisch.
+      function rawColorMap(rks) {{
+        var names = [];
+        rks.forEach(function(r) {{
+          var nm = r.key || "(ohne Key)";
+          if (names.indexOf(nm) === -1) names.push(nm);
+        }});
+        names.sort();
+        var map = Object.create(null);
+        // Goldener Schnitt auf erlaubtem Farbton-Bogen 311°..177° — die Sperrzone
+        // 177..311° gehoert Owner-Blau (~217°) und Gruppen-Lila (~271°) mit je
+        // 40° Sicherheitsabstand, damit Anwendungs-Farben nie mit den festen
+        // Segmente-Farben verwechselt werden koennen.
+        names.forEach(function(nm, i) {{
+          map[nm] = (311 + ((i * 0.6180339887) % 1) * 226) % 360;
+        }});
+        return map;
+      }}
+      function rawHue(map, nm) {{
+        if (Object.prototype.hasOwnProperty.call(map, nm)) return map[nm];
+        var h = 0;  // Fallback fuer Anwendungen, die nur in der Zeitreihe auftauchen
+        for (var i = 0; i < nm.length; i++) h = (h * 31 + nm.charCodeAt(i)) | 0;
+        return (311 + (Math.abs(h) % 1000) / 1000 * 226) % 360;
+      }}
+
       function buildTable(rows, cols) {{
         if (!rows || !rows.length) return '<div class="empty-hint">Keine Daten</div>';
         var h = '<table><thead><tr>';
@@ -5147,16 +5176,44 @@ async def nutzung_page(request: Request):
                 }});
               }}
               if (anyRawTime) {{
-                barDatasets.push({{
-                  label: "Raw-Proxy",
-                  data: rawArr,
-                  backgroundColor: "rgba(34, 197, 94, 0.7)",
-                  borderColor: "rgba(34, 197, 94, 1)",
-                  borderWidth: 1,
-                  borderRadius: 4,
-                  stack: "time",
-                  yAxisID: "y"
+                // Raw-Segment nach Anwendung aufteilen (raw_keys_sec pro Zeitbucket).
+                // Ohne Key-Breakdown (Alt-CSVs) bleibt ein grünes Gesamt-Segment.
+                var rkNames = [];
+                (data.raw_keys || []).forEach(function(r) {{ if (r.key) rkNames.push(r.key); }});
+                (data.by_time || []).forEach(function(d) {{
+                  Object.keys(d.raw_keys_sec || {{}}).forEach(function(k) {{
+                    if (k && rkNames.indexOf(k) === -1) rkNames.push(k);
+                  }});
                 }});
+                if (rkNames.length) {{
+                  if ((data.raw_keys || []).some(function(r) {{ return !r.key; }}))
+                    rkNames.push("");  // Alt-Zeilen ohne Key als eigenes Segment
+                  var cmap = rawColorMap(data.raw_keys || []);
+                  rkNames.forEach(function(nm) {{
+                    var hue = rawHue(cmap, nm || "(ohne Key)");
+                    barDatasets.push({{
+                      label: nm || "(ohne Key)",
+                      data: (data.by_time || []).map(function(d) {{ return (d.raw_keys_sec || {{}})[nm] || 0; }}),
+                      backgroundColor: "hsla(" + hue + ",72%,55%,0.7)",
+                      borderColor: "hsl(" + hue + ",72%,45%)",
+                      borderWidth: 1,
+                      borderRadius: 4,
+                      stack: "time",
+                      yAxisID: "y"
+                    }});
+                  }});
+                }} else {{
+                  barDatasets.push({{
+                    label: "Raw-Proxy",
+                    data: rawArr,
+                    backgroundColor: "rgba(34, 197, 94, 0.7)",
+                    borderColor: "rgba(34, 197, 94, 1)",
+                    borderWidth: 1,
+                    borderRadius: 4,
+                    stack: "time",
+                    yAxisID: "y"
+                  }});
+                }}
               }}
             }} else {{
               barDatasets = [{{
@@ -5244,8 +5301,13 @@ async def nutzung_page(request: Request):
             var rkSec = document.getElementById("rawkeys-section");
             if (hasKeyBreakdown) {{
               rkSec.style.display = "";
+              var cmapTbl = rawColorMap(rks);
               document.getElementById("table-rawkeys").innerHTML = buildTable(
-                rks.map(function(r) {{ return {{label: r.key || "(ohne Key)", requests: r.requests, seconds: r.seconds}}; }}),
+                rks.map(function(r) {{
+                  var nm = r.key || "(ohne Key)";
+                  var dot = '<span style="display:inline-block;width:0.65em;height:0.65em;border-radius:50%;background:hsl(' + rawHue(cmapTbl, nm) + ',72%,55%);margin-right:0.45em;"></span>';
+                  return {{label: dot + nm, requests: r.requests, seconds: r.seconds}};
+                }}),
                 [{{key: "label", label: "Anwendung"}}, {{key: "requests", label: "Anfragen"}}, {{key: "seconds", label: "Zeit", fmt: "sec"}}]
               );
             }} else {{
