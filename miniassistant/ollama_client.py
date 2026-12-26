@@ -486,15 +486,34 @@ def _num_ctx_cache_key(config: dict[str, Any], model_name: str | None) -> str:
     return f"{prov_type}|{_effective_provider_base_url(prov, prov_type)}|{api_model or resolved}"
 
 
-def _probe_num_ctx_for_model(config: dict[str, Any], model_name: str | None) -> int | None:
-    """Liest Context-Feld providerseitig. Läuft nur, wenn Config kein num_ctx enthält."""
+def _llama_swap_root_url(base_url: str) -> str:
+    base = base_url.rstrip("/")
+    if base.lower().endswith("/v1"):
+        base = base[:-len("/v1")].rstrip("/")
+    return base
+
+
+def _model_is_unloaded_from_payload(payload: Any, *model_names: str) -> bool:
+    """True nur wenn ein Modell-Eintrag explizit als nicht geladen gemeldet wird."""
+    entry = extract_model_payload(payload, *model_names)
+    if entry is None:
+        return True
+    if not isinstance(entry, dict):
+        return False
+    status = entry.get("status")
+    value = status.get("value") if isinstance(status, dict) else status
+    return str(value or "").lower() == "unloaded"
+
+
+def _probe_num_ctx_for_model(config: dict[str, Any], model_name: str | None) -> tuple[int | None, bool]:
+    """Liest Context-Feld providerseitig. Returns (value, should_cache)."""
     resolved = resolve_model(config, model_name) or model_name or ""
     if not resolved:
-        return None
+        return None, True
     prov, api_model = get_provider_config(config, resolved)
     model = (api_model or resolved or "").strip()
     if not model:
-        return None
+        return None, True
     prov_type = str(prov.get("type", "ollama")).lower().strip()
     base_url = _effective_provider_base_url(prov, prov_type)
     api_key = prov.get("api_key")
@@ -502,22 +521,40 @@ def _probe_num_ctx_for_model(config: dict[str, Any], model_name: str | None) -> 
 
     if prov_type == "ollama":
         data = _http_json_post(f"{base_url}/api/show", {"name": model}, headers=_auth_headers(api_key))
-        return _first_context_length(data, hints)
+        return _first_context_length(data, hints), True
 
     if prov_type in ("openai", "openai-compat", "deepseek"):
         from miniassistant.openai_client import _api_headers as _oai_headers, _api_url as _oai_url
 
         headers = _oai_headers(api_key or "")
         model_path = quote(model, safe="/")
-        for url in (f"{_oai_url(base_url, '/models')}/{model_path}", _oai_url(base_url, "/models")):
-            ctx = _first_context_length(_http_json_get(url, headers), hints)
+        models_url = _oai_url(base_url, "/models")
+        list_data = None
+        for url in (f"{models_url}/{model_path}", models_url):
+            data = _http_json_get(url, headers)
+            if url == models_url:
+                list_data = data
+            ctx = _first_context_length(data, hints)
             if ctx:
-                return ctx
-        return None
+                return ctx, True
+
+        # llama-swap: loaded models expose n_ctx upstream even if the main model list omits it.
+        if prov_type == "openai-compat":
+            swap_base = _llama_swap_root_url(base_url)
+            model_path = quote(model, safe="/")
+            for url in (f"{swap_base}/upstream/{model_path}/models", f"{swap_base}/upstream/{model_path}/slots"):
+                ctx = _first_context_length(_http_json_get(url, headers), hints)
+                if ctx:
+                    return ctx, True
+
+        # Model unloaded: no context reported yet. Don't persist the fallback for this provider.
+        if prov_type == "openai-compat" and list_data is not None and _model_is_unloaded_from_payload(list_data, *hints):
+            return None, False
+        return None, True
 
     if prov_type == "google":
         if not api_key:
-            return None
+            return None, True
         from miniassistant.google_client import GOOGLE_API_VERSION, _api_headers as _google_headers
 
         headers = _google_headers(api_key)
@@ -525,12 +562,12 @@ def _probe_num_ctx_for_model(config: dict[str, Any], model_name: str | None) -> 
         for url in (f"{base_url}/{GOOGLE_API_VERSION}/models/{model_path}", f"{base_url}/{GOOGLE_API_VERSION}/models"):
             ctx = _first_context_length(_http_json_get(url, headers), hints)
             if ctx:
-                return ctx
-        return None
+                return ctx, True
+        return None, True
 
     if prov_type == "anthropic":
         if not api_key:
-            return None
+            return None, True
         from miniassistant.claude_client import _api_headers as _anth_headers
 
         headers = _anth_headers(api_key)
@@ -538,9 +575,9 @@ def _probe_num_ctx_for_model(config: dict[str, Any], model_name: str | None) -> 
         for url in (f"{base_url}/v1/models/{model_path}", f"{base_url}/v1/models"):
             ctx = _first_context_length(_http_json_get(url, headers), hints)
             if ctx:
-                return ctx
+                return ctx, True
 
-    return None
+    return None, True
 
 
 def _configured_num_ctx_for_model(config: dict[str, Any], model_name: str | None) -> int | None:
@@ -573,8 +610,9 @@ def get_num_ctx_for_model(config: dict[str, Any], model_name: str) -> int:
     if hit:
         return value or DEFAULT_NUM_CTX
 
-    value = _probe_num_ctx_for_model(config, model_name)
-    _num_ctx_cache_set(cache_key, value)
+    value, should_cache = _probe_num_ctx_for_model(config, model_name)
+    if should_cache:
+        _num_ctx_cache_set(cache_key, value)
     return value or DEFAULT_NUM_CTX
 
 

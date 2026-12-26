@@ -46,7 +46,9 @@ browser = ["curl_cffi>=0.7"]
 # js: Playwright für JavaScript-lastige Seiten (SPAs, React/Vue/Angular); lädt ~300MB Chromium
 js = ["playwright>=1.40"]
 # mempalace: AI memory system with semantic search (ChromaDB vector store, knowledge graph)
-mempalace = ["mempalace>=3.0"]
+# tokenizers<1.0: 1.0.0 ist ein umgeschriebenes Binding und zerstoert die ChromaDB-Embeddings —
+# chromadb/mempalace deklarieren nur Untergrenzen, daher Obergrenze setzen (loest auf 0.23.3 auf)
+mempalace = ["mempalace>=3.0", "tokenizers>=0.15,<1.0"]
 # docs: Dokument-Anhaenge (PDF, DOCX) extrahieren. pypdfium2 rendert gescannte PDFs zu PNGs (Vision-Fallback).
 docs = ["pypdf>=4", "pypdfium2>=4", "python-docx>=1"]
 # mcp: MCP-Client fuer externe Tools (stdio + Streamable HTTP Transport)

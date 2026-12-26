@@ -139,15 +139,20 @@ Aktiviere in der Config `raw_proxy.enabled: true` fuer einen direkten Proxy (`/r
 # config.yaml
 raw_proxy:
   enabled: true
-  token: "dein-token"   # Optional: wenn leer, keine Auth erforderlich
-  rate_limit: 100       # Requests pro Minute (default 100; 0 = deaktiviert)
+  rate_limit: 100       # Requests pro Minute pro IP (default 100; 0 = deaktiviert)
+  keys:                 # Sub-Keys ("Anwendungen") — der einzige Zugang zu /raw/v1/
+    - name: mc-plugin
+      token: "key-a"
+      allowed_models: [qwen3-35b-a3b]   # nur fuer diesen Key (leer = alle)
+      rate_limit: 60                    # req/min pro Key (0 = aus)
+      enabled: true                     # false = abgelehnt (401), Token bleibt erhalten
 ```
 
 **Wichtig:**
-- `raw_proxy.token`: Wird **automatisch generiert** wenn `enabled: true` aber kein Token vorhanden (wie `server.token`).
-- Token anzeigen: `miniassistant token --raw-proxy`
-- Token neu generieren: `miniassistant token --raw-proxy --regenerate`
-- Separate Rate Limits: `server.rate_limit` fuer `/v1/`, `raw_proxy.rate_limit` fuer `/raw/v1/`.
+- Auth laeuft **ausschliesslich** ueber `keys`: ohne Key mit Token liefert `/raw/v1/` 503, fehlender/falscher Token 401.
+- Sub-Keys verwalten (anlegen/deaktivieren/loeschen, Token pro Key ein-/ausblenden): Web-UI → Konfiguration → Sektion „Raw-Proxy" → Unterbereich „Sub-Keys". Statistik auf `/nutzung`: Raw bleibt Gesamt, plus Breakdown pro Anwendung.
+- Sub-Keys anzeigen: `miniassistant token --raw-proxy`; neuen Key anlegen: `miniassistant token --raw-proxy --regenerate` (Token wird einmalig angezeigt).
+- Separate Rate Limits: `server.rate_limit` fuer `/v1/`, `raw_proxy.rate_limit` pro IP fuer `/raw/v1/`, `keys[*].rate_limit` pro Key.
 
 ```bash
 # Modelle von allen OpenAI-kompatiblen Providern
@@ -216,10 +221,10 @@ response = client.chat.completions.create(
 |------|--------------|------|---------------|
 | `/chat` | Web-UI | `server.token` | Ja |
 | `/v1/*` | MiniAssistant API | `server.token` | Ja |
-| `/raw/v1/*` | Raw Proxy | `raw_proxy.token` | Nein |
+| `/raw/v1/*` | Raw Proxy | `raw_proxy.keys[*].token` (Sub-Keys) | Nein |
 | `/api/*` | Interne APIs | `server.token` | Ja |
 | `/nutzung` | Usage Tracking | `server.token` | Ja |
-| `/config` | Config-Editor | `server.token` | Ja |
+| `/config` | Config-Editor (inkl. Raw-Proxy Sub-Keys) | `server.token` | Ja |
 
 **Nur Raw-Proxy freigeben?** Siehe Reverse-Proxy Beispiel oben - dann sind `/v1/`, `/chat`, `/api/*` usw. **nicht** von aussen erreichbar.
 
