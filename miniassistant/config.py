@@ -134,6 +134,16 @@ def _default_search_engine_id(engines: dict[str, Any], explicit: str | None) -> 
     return None
 
 
+def _int_default(value: Any, default: int) -> int:
+    """int() mit Default bei None/Fehler — 0 bleibt 0 (kein 'or'-Fallback)."""
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _search_engines_merged(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return _normalize_search_engines(data.get("search_engines"))
 
@@ -736,7 +746,7 @@ def _merge_with_defaults(data: dict[str, Any]) -> dict[str, Any]:
             # Host). Gesetzt → nur diese Peers dürfen forwarden, trust_forwarded wird ignoriert.
             "trusted_proxies": [str(p) for p in (server.get("trusted_proxies") or [])],
             # Requests/Minute pro IP für / und /v1 (0 = aus). raw_proxy hat eigenes Limit.
-            "rate_limit": int(server.get("rate_limit", 100) or 0),
+            "rate_limit": _int_default(server.get("rate_limit", 100), 100),
             # Größen-Rotation für agent_actions.log (+ Group-Tees): ab N MB → .1/.2/…, 0 = aus.
             "log_rotate_mb": int(server.get("log_rotate_mb", 20) or 0),
             "log_rotate_keep": int(server.get("log_rotate_keep", 3) or 0),
@@ -781,7 +791,8 @@ def _merge_with_defaults(data: dict[str, Any]) -> dict[str, Any]:
         "raw_proxy": {
             "enabled": bool((data.get("raw_proxy") or {}).get("enabled", False)),
             "keys": _normalize_raw_proxy_keys((data.get("raw_proxy") or {}).get("keys")),
-            "rate_limit": int((data.get("raw_proxy") or {}).get("rate_limit", 100) or 100),
+            # 0 = aus (kein 'or 100', sonst wird 0 zu 100)
+            "rate_limit": _int_default((data.get("raw_proxy") or {}).get("rate_limit", 100), 100),
             # Slot-Cache am /raw/v1 default OFF (User-controlled prompts → wenig stabiler Prefix)
             "slot_cache": bool((data.get("raw_proxy") or {}).get("slot_cache", False)),
             # Raum-Persona im Roh-Modus: persona=false schaltet das Spritzen ab,

@@ -163,7 +163,7 @@ Web-UI und API (Bind-Adresse, **Port**, Token). Port und Host sind einstellbar (
 | `log_rotate_mb` | integer | nein | `20` | Größen-Rotation für `agent_actions.log` (und Group-Tee-Logs): erreicht die Datei N MB, wird sie zu `.1` rotiert (`.1`→`.2` usw.). `0` = Rotation aus. Greift nur, wenn `log_agent_actions` aktiv ist (Rotation passiert beim Schreiben). |
 | `log_rotate_keep` | integer | nein | `3` | Anzahl behaltener rotierter Generationen (`.1` bis `.N`); ältere werden verworfen. |
 | `trust_forwarded` | boolean | nein | `false` | Nur hinter einem **vertrauenswürdigen** Reverse-Proxy auf `true` setzen. Dann werden `X-Forwarded-For`/`X-Real-IP` als echte Client-IP genutzt (für Rate-Limit und Brute-Force-Schutz). **Ohne diese Option** sieht der Server hinter einem Proxy jede Anfrage als von `127.0.0.1` kommend → alle Clients teilen sich einen Zähler, und ein einzelner Angreifer kann per fehlgeschlagener Logins **alle** Nutzer 1 h aussperren. **Niemals** ohne davorgeschalteten Proxy aktivieren, sonst kann jeder Client seine IP per Header fälschen. Läuft der Proxy auf einem **anderen Host** (Bind `0.0.0.0` nötig), stattdessen `trusted_proxies` verwenden. |
-| `trusted_proxies` | Liste | nein | `[]` | Peer-IPs, deren `X-Forwarded-For`/`X-Real-IP` akzeptiert wird (z. B. `["10.0.0.1"]` = IP des Reverse-Proxys). Sobald gesetzt, wird `trust_forwarded` **ignoriert**: Nur Requests, die direkt von einer dieser IPs kommen, dürfen forwarden — Direktzugriffe am Proxy vorbei können ihre IP damit **nicht** mehr fälschen und zählen mit ihrer echten Peer-IP. Der sichere Weg, wenn der Proxy auf einem anderen Host läuft und der Port deshalb auf `0.0.0.0` gebunden ist. |
+| `trusted_proxies` | Liste | nein | `[]` | Peer-IPs, deren `X-Forwarded-For`/`X-Real-IP` akzeptiert wird (z. B. `["10.0.0.1"]` = IP des Reverse-Proxys). Sobald gesetzt, wird `trust_forwarded` **ignoriert**: Nur Requests, die direkt von einer dieser IPs kommen, dürfen forwarden — Direktzugriffe am Proxy vorbei können ihre IP damit **nicht** mehr fälschen und zählen mit ihrer echten Peer-IP. Der sichere Weg, wenn der Proxy auf einem anderen Host läuft und der Port deshalb auf `0.0.0.0` gebunden ist. Einträge können auch CIDR sein (`"10.0.0.0/8"`). **Achtung:** Es zählt die *TCP-Peer-IP*, nicht die Host-IP — bei Proxy auf derselben Maschine also `"127.0.0.1"` eintragen (oder stattdessen `trust_forwarded: true`), bei Docker/NAT die Gateway-IP. |
 
 **Body-Size-Limits (fix):** Chat-, Onboarding-, OpenAI-compat-, Raw-Proxy- und Webhook-Endpoints akzeptieren bis zu **35 MB** (Bilder/Audio/Dokumente als base64). Config + andere `/api/*` Endpoints: **1 MB**. Bei Überschreitung: HTTP 413.
 
@@ -195,6 +195,7 @@ location /api/ {
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
 
     # Pflicht für SSE (Streaming)
     proxy_buffering off;
@@ -209,6 +210,7 @@ location /v1/ {
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
 }
 ```
 
@@ -730,6 +732,9 @@ server:
                             # Ohne Proxy weglassen — sonst kann jeder Client seine IP faelschen.
   # trusted_proxies:        # Proxy auf ANDEREM Host: nur diese Peer-IPs duerfen
   #   - 10.0.0.1            # X-Forwarded-For/X-Real-IP setzen (trust_forwarded wird dann ignoriert).
+  #                         # CIDR geht auch ("10.0.0.0/8"). Bei Proxy auf gleicher
+  #                         # Maschine hier "127.0.0.1" eintragen (Peer-IP!) oder
+  #                         # stattdessen trust_forwarded: true verwenden.
 
 # Raw OpenAI Proxy (optional)
 raw_proxy:

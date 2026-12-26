@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import ipaddress
 import json
 import logging
 import os
@@ -124,6 +125,41 @@ def _get_trust_conf() -> tuple[bool, frozenset[str]]:
     return tf, proxies
 
 
+def _ip_in_proxies(ip_str: str, proxies: frozenset[str]) -> bool:
+    """Exakte IP oder CIDR (z.B. '10.0.0.0/8') in trusted_proxies. IPv4-mapped
+    IPv6 ('::ffff:127.0.0.1') wird auf die IPv4-Form normalisiert."""
+    try:
+        ip = ipaddress.ip_address(ip_str.strip())
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    for entry in proxies:
+        try:
+            if "/" in entry:
+                net = ipaddress.ip_network(entry.strip(), strict=False)
+                if net.version == ip.version and ip in net:
+                    return True
+            else:
+                other = ipaddress.ip_address(entry.strip())
+                if isinstance(other, ipaddress.IPv6Address) and other.ipv4_mapped:
+                    other = other.ipv4_mapped
+                if ip == other:
+                    return True
+        except ValueError:
+            continue
+    return False
+
+
+def _is_trusted_peer(peer: str, trust_forwarded: bool, trusted_proxies: frozenset[str]) -> bool:
+    """Forwarded-Header vertrauenswürdig? Bei trusted_proxies nur die TCP-Peer-IP
+    (bei Proxy auf gleicher Maschine also '127.0.0.1', nicht die LAN-IP des Hosts),
+    sonst trust_forwarded=true (Alles-trusten, Port nur über den Proxy erreichbar)."""
+    if trusted_proxies:
+        return _ip_in_proxies(peer, trusted_proxies)
+    return trust_forwarded
+
+
 def _client_ip(request: Request) -> str:
     """Client-IP für Rate-Limit/Ban-Buckets.
     Forwarded-Header (X-Forwarded-For/X-Real-IP) werden nur akzeptiert wenn:
@@ -134,14 +170,13 @@ def _client_ip(request: Request) -> str:
     Sonst zählt die Peer-IP selbst."""
     peer = (request.client.host if request.client else None) or "unknown"
     trust_forwarded, trusted_proxies = _get_trust_conf()
-    trusted = (peer in trusted_proxies) if trusted_proxies else trust_forwarded
-    if not trusted:
+    if not _is_trusted_peer(peer, trust_forwarded, trusted_proxies):
         return peer
     # Walk XFF right-to-left: rightmost entry not in trusted_proxies is the real
     # client (leftmost entries are client-supplied and spoofable).
     xff = [p.strip() for p in request.headers.get("x-forwarded-for", "").split(",") if p.strip()]
     for entry in reversed(xff):
-        if trusted_proxies and entry in trusted_proxies:
+        if trusted_proxies and _ip_in_proxies(entry, trusted_proxies):
             continue
         return entry
     return request.headers.get("x-real-ip", "").strip() or peer
@@ -181,8 +216,12 @@ def _get_rate_limit(path: str = "/") -> int:
         return raw_limit if path.startswith("/raw/v1") else server_limit
     try:
         cfg = load_config()
-        server_limit = int((cfg.get("server") or {}).get("rate_limit", 100) or 100)
-        raw_limit = int((cfg.get("raw_proxy") or {}).get("rate_limit", 100) or 100)
+        # 0 = aus, daher kein 'or 100' (das machte 0 zu 100 und tötete den <= 0-Check)
+        def _lim(section: dict, default: int = 100) -> int:
+            v = section.get("rate_limit", default)
+            return int(v) if v is not None else default
+        server_limit = _lim(cfg.get("server") or {})
+        raw_limit = _lim(cfg.get("raw_proxy") or {})
     except Exception:
         server_limit = 100
         raw_limit = 100
@@ -555,7 +594,14 @@ async def _token_cookie_middleware(request: Request, call_next):
                 if params:
                     clean_url += "?" + urlencode(params)
                 resp = _Redirect(url=clean_url, status_code=302)
-                is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+                # X-Forwarded-Proto nur vom vertrauenswürdigen Proxy glauben — sonst
+                # setzt ein Client mit Header 'https' das Cookie fälschlich auf secure.
+                _peer = (request.client.host if request.client else None) or "unknown"
+                _tf, _proxies = _get_trust_conf()
+                is_https = request.url.scheme == "https" or (
+                    _is_trusted_peer(_peer, _tf, _proxies)
+                    and request.headers.get("x-forwarded-proto", "").strip().lower() == "https"
+                )
                 resp.set_cookie("ma_token", url_token, httponly=True, samesite="strict", secure=is_https, max_age=365 * 24 * 3600)
                 return resp
     response = await call_next(request)

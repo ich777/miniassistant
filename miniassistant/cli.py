@@ -702,15 +702,18 @@ def serve(ctx: click.Context, host: str | None, port: int | None) -> None:
     logging.getLogger("uvicorn.access").addFilter(_LogPollFilter())
     # proxy_headers default = True macht Uvicorn XFF/X-Real-IP vertrauen (default forwarded_allow_ips="127.0.0.1").
     # Damit kann jeder Localhost-Client request.client.host spoofen → Rate-Limit-Bypass.
-    # Nur aktivieren wenn server.trust_forwarded explizit gesetzt ist.
+    # Nur aktivieren wenn server.trust_forwarded explizit gesetzt ist — und nicht bei
+    # trusted_proxies: dann muss request.client.host die echte TCP-Peer-IP des Proxies
+    # bleiben, sonst erkennt _client_ip den Proxy nicht und XFF wird ignoriert.
     try:
-        _trust_fwd = bool((config.get("server") or {}).get("trust_forwarded"))
+        _srv_cfg = config.get("server") or {}
+        _proxy_headers = bool(_srv_cfg.get("trust_forwarded")) and not bool(_srv_cfg.get("trusted_proxies"))
     except Exception:
-        _trust_fwd = False
+        _proxy_headers = False
     uvicorn.run(
         app, host=h, port=p, log_level="info",
-        proxy_headers=_trust_fwd,
-        forwarded_allow_ips=("*" if _trust_fwd else None),
+        proxy_headers=_proxy_headers,
+        forwarded_allow_ips=("*" if _proxy_headers else None),
     )
 
 
