@@ -69,6 +69,10 @@ Antwort:
 }
 ```
 
+Der Detail-Endpunkt `GET /v1/models/{id}` liefert zusaetzlich `num_ctx` und `context_length`,
+wenn die Context-Groesse bekannt ist. Ist sie nicht gesetzt, versucht MiniAssistant sie beim
+ersten Chat providerseitig zu ermitteln; ohne API-Angabe gilt der Default `65536`.
+
 ### Chat (Non-Streaming)
 
 ```bash

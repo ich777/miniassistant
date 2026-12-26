@@ -19,6 +19,7 @@ _log = logging.getLogger("miniassistant")
 from miniassistant.agent_loader import append_system_note, build_system_prompt, refresh_datetime_in_prompt
 from miniassistant.config import load_config
 from miniassistant.ollama_client import (
+    DEFAULT_NUM_CTX,
     chat as ollama_chat,
     chat_stream as ollama_chat_stream,
     get_api_key_for_model,
@@ -3036,7 +3037,7 @@ def _run_tool(
         # nicht den Kontext fluten (sonst sofort Compaction). ~30% von num_ctx in Zeichen
         # (Tokenschätzung ~3 chars/token) → genug Spielraum für System-Prompt, Tools, History, Antwort.
         # Größere Dokumente liest das Modell chunk-weise über offset.
-        _nctx = int(config.get("_active_num_ctx") or 32768)
+        _nctx = int(config.get("_active_num_ctx") or DEFAULT_NUM_CTX)
         _char_cap = max(8000, int(_nctx * 0.30 * 3))
         if _mc > _char_cap:
             _log.info("read_url: max_chars %d über Cap %d (num_ctx=%d) → gedeckelt", _mc, _char_cap, _nctx)
@@ -4315,7 +4316,7 @@ def _run_tool(
                     _log.info("invoke_model: retry succeeded for %s on attempt %d", resolved, _invoke_attempt + 1)
                 # Ergebnis begrenzen damit der Orchestrator-Context nicht gesprengt wird
                 _orch_model = resolve_model(config, None)
-                _orch_ctx = get_num_ctx_for_model(config, _orch_model) if _orch_model else 32768
+                _orch_ctx = get_num_ctx_for_model(config, _orch_model) if _orch_model else DEFAULT_NUM_CTX
                 _max_result_tokens = int(_orch_ctx * 0.15)
                 if _estimate_tokens(_sub_result) > _max_result_tokens:
                     _max_chars = _max_result_tokens * 3

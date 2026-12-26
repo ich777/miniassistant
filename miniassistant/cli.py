@@ -156,9 +156,9 @@ def config_cmd(ctx: click.Context) -> None:
         base_url = prov["base_url"]
 
         num_ctx_current = prov.get("num_ctx")
-        num_ctx_default = str(num_ctx_current) if num_ctx_current is not None else "32768"
-        num_ctx = _prompt_text("num_ctx (Context-Länge)", default=num_ctx_default, use_questionary=_use_q)
-        prov["num_ctx"] = int(num_ctx) if num_ctx.strip() else None
+        num_ctx_default = str(num_ctx_current) if num_ctx_current is not None else ""
+        num_ctx = _prompt_text("num_ctx (Context-Länge, leer=auto)", default=num_ctx_default, use_questionary=_use_q)
+        prov["num_ctx"] = int(num_ctx) if num_ctx.strip() and num_ctx.strip() != "0" else None
 
         # Server (Bind + Token)
         server = config.get("server") or {}
@@ -1221,7 +1221,7 @@ def providers_add(ctx: click.Context, name: str) -> None:
         if "://" not in base_url:
             base_url = f"http://{base_url}"
         prov_cfg["base_url"] = base_url.rstrip("/")
-        num_ctx = _prompt_text("num_ctx (Context-Länge, 0=Server-Default)", default="32768", use_questionary=_use_q)
+        num_ctx = _prompt_text("num_ctx (Context-Länge, leer/0=auto)", default="", use_questionary=_use_q)
         if num_ctx.strip() and num_ctx.strip() != "0":
             prov_cfg["num_ctx"] = int(num_ctx)
 
@@ -1249,7 +1249,7 @@ def providers_add(ctx: click.Context, name: str) -> None:
         api_key = _prompt_text("API-Key (leer = keiner)", default="", use_questionary=_use_q)
         if api_key.strip():
             prov_cfg["api_key"] = api_key.strip()
-        num_ctx = _prompt_text("num_ctx (Context-Länge, 0=Server-Default)", default="32768", use_questionary=_use_q)
+        num_ctx = _prompt_text("num_ctx (Context-Länge, leer/0=auto)", default="", use_questionary=_use_q)
         if num_ctx.strip() and num_ctx.strip() != "0":
             prov_cfg["num_ctx"] = int(num_ctx)
 
@@ -1331,11 +1331,9 @@ def providers_add(ctx: click.Context, name: str) -> None:
         api_key = _prompt_text("API-Key (leer lassen wenn nicht nötig)", default="", use_questionary=_use_q)
         if api_key.strip():
             prov_cfg["api_key"] = api_key.strip()
-        num_ctx = _prompt_text("num_ctx (Context-Länge, modellabhängig)", default="32768", use_questionary=_use_q)
+        num_ctx = _prompt_text("num_ctx (Context-Länge, leer/0=auto)", default="", use_questionary=_use_q)
         if num_ctx.strip() and num_ctx.strip() != "0":
             prov_cfg["num_ctx"] = int(num_ctx)
-        else:
-            prov_cfg["num_ctx"] = 32768
         if _use_q:
             think = questionary.confirm("Thinking aktivieren?", default=False).ask()
         else:

@@ -22,12 +22,19 @@ import re
 import threading
 import time
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, Request, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from miniassistant.config import load_config
+from miniassistant.ollama_client import (
+    DEFAULT_NUM_CTX,
+    context_length_from_payload,
+    extract_model_payload,
+    get_configured_or_cached_num_ctx_for_model,
+)
 
 _log = logging.getLogger("miniassistant.raw_proxy")
 
@@ -271,6 +278,33 @@ def _get_provider_url_and_key(provider_cfg: dict[str, Any]) -> tuple[str, str | 
     return base_url, api_key
 
 
+def _raw_models_url(base_url: str) -> str:
+    base = str(base_url).rstrip("/")
+    return f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"
+
+
+def _raw_get_json(url: str, headers: dict[str, str]) -> Any | None:
+    try:
+        r = httpx.get(url, headers=headers, timeout=10.0)
+        r.raise_for_status()
+        return r.json()
+    except Exception as exc:
+        _log.debug("raw_proxy: GET %s failed: %s", url, exc)
+        return None
+
+
+def _raw_model_context(
+    entry: dict[str, Any],
+    config: dict[str, Any],
+    requested_model: str,
+    resolved_model: str,
+) -> int | None:
+    ctx = context_length_from_payload(entry, requested_model, resolved_model)
+    if ctx:
+        return ctx
+    return get_configured_or_cached_num_ctx_for_model(config, requested_model)
+
+
 # ---------------------------------------------------------------------------
 #  GET /raw/v1/models
 # ---------------------------------------------------------------------------
@@ -317,12 +351,17 @@ async def list_models(request: Request):
                     model_id = m.get("id", "")
                     full_id = f"{prov_name}/{model_id}"
                     if model_id and _is_model_allowed(key_entry, full_id):
-                        all_models.append({
-                            "id": full_id,
-                            "object": "model",
-                            "created": m.get("created", 0),
-                            "owned_by": prov_name,
-                        })
+                        # Rohdaten möglichst durchreichen, aber Context normieren.
+                        entry = dict(m)
+                        entry["id"] = full_id
+                        entry.setdefault("object", "model")
+                        entry.setdefault("created", 0)
+                        entry["owned_by"] = prov_name
+                        ctx = _raw_model_context(entry, config, full_id, model_id)
+                        if ctx:
+                            entry["num_ctx"] = ctx
+                            entry["context_length"] = ctx
+                        all_models.append(entry)
             except Exception as e:
                 _log.warning("Failed to fetch models from %s: %s", prov_name, e)
                 continue
@@ -333,6 +372,67 @@ async def list_models(request: Request):
     all_models = await loop.run_in_executor(_chat_executor, _fetch_all_models)
 
     return JSONResponse({"object": "list", "data": all_models})
+
+
+@router.get("/models/{model_id:path}")
+async def get_model(request: Request, model_id: str):
+    """Details zu einem Modell direkt vom ursprünglichen OpenAI-kompatiblen Provider."""
+    key_entry = _authenticate(request)
+    _check_key_rate(key_entry)
+
+    config = load_config()
+    raw_cfg = config.get("raw_proxy") or {}
+    if not raw_cfg.get("enabled", False):
+        raise HTTPException(status_code=404, detail="Raw proxy not enabled")
+
+    if not _is_model_allowed(key_entry, model_id):
+        raise HTTPException(status_code=403, detail=f"Model not allowed via raw proxy: {model_id}")
+
+    prov_name, prov_cfg = _get_provider_for_model(config, model_id)
+    if not prov_cfg:
+        raise HTTPException(status_code=404, detail=f"No provider found for model: {model_id}")
+
+    prov_type = str(prov_cfg.get("type", "ollama")).lower()
+    if prov_type not in ("openai", "openai-compat", "deepseek"):
+        raise HTTPException(status_code=404, detail=f"Raw proxy supports only OpenAI-compatible providers: {model_id}")
+
+    # Alias/Provider-Präfix auflösen, aber im Response die vom Client verwendete Raw-ID behalten.
+    aliases = (prov_cfg.get("models") or {}).get("aliases") or {}
+    lookup_model = model_id.split("/", 1)[1] if model_id.startswith(f"{prov_name}/") else model_id
+    resolved_model = aliases.get(lookup_model, lookup_model)
+    if resolved_model.startswith(f"{prov_name}/"):
+        resolved_model = resolved_model[len(f"{prov_name}/"):]
+    elif "/" in resolved_model:
+        resolved_model = resolved_model.split("/", 1)[-1]
+
+    base_url, api_key = _get_provider_url_and_key(prov_cfg)
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    def _fetch_model_detail():
+        models_url = _raw_models_url(base_url)
+        model_url = f"{models_url}/{quote(resolved_model, safe='/')}"
+        entry = extract_model_payload(_raw_get_json(model_url, headers), model_id, resolved_model)
+        if entry is None:
+            listing = _raw_get_json(models_url, headers)
+            entry = extract_model_payload(listing, model_id, resolved_model)
+        if not isinstance(entry, dict):
+            entry = {"id": model_id, "object": "model", "created": 0, "owned_by": prov_name}
+        entry = dict(entry)
+        entry["id"] = model_id
+        entry.setdefault("object", "model")
+        entry.setdefault("created", 0)
+        entry["owned_by"] = prov_name
+        ctx = _raw_model_context(entry, config, model_id, resolved_model) or DEFAULT_NUM_CTX
+        entry["num_ctx"] = ctx
+        entry["context_length"] = ctx
+        return entry
+
+    from miniassistant.web.app import _chat_executor
+    loop = asyncio.get_event_loop()
+    entry = await loop.run_in_executor(_chat_executor, _fetch_model_detail)
+    return JSONResponse(entry)
 
 
 # ---------------------------------------------------------------------------

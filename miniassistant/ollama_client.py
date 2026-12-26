@@ -4,11 +4,29 @@ Ollama-API: Modelle auflisten, Modell-Details/Caps, Chat mit num_ctx, think und 
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
 _log = logging.getLogger("miniassistant.ollama_client")
+
+DEFAULT_NUM_CTX = 65536
+_NUM_CTX_CACHE: dict[str, tuple[float, int | None]] = {}
+_NUM_CTX_CACHE_LOCK = threading.Lock()
+_NUM_CTX_POSITIVE_TTL = 6 * 60 * 60
+_NUM_CTX_NEGATIVE_TTL = 5 * 60
+_NUM_CTX_PROBE_TIMEOUT = 2.0
+_DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+_DEFAULT_PROVIDER_BASE_URLS = {
+    "google": "https://generativelanguage.googleapis.com",
+    "openai": "https://api.openai.com",
+    "deepseek": "https://api.deepseek.com",
+    "openai-compat": "http://127.0.0.1:8000",
+    "anthropic": "https://api.anthropic.com",
+}
 
 
 def _auth_headers(api_key: str | None) -> dict[str, str]:
@@ -328,18 +346,262 @@ def get_api_key_for_model(config: dict[str, Any], model_name: str) -> str | None
     return prov.get("api_key") or None
 
 
+def _num_ctx_cache_get(key: str) -> tuple[bool, int | None]:
+    """True wenn der Schlüssel gültig gecacht ist. None = erkannt 'nichts gefunden'."""
+    with _NUM_CTX_CACHE_LOCK:
+        entry = _NUM_CTX_CACHE.get(key)
+        if entry is None:
+            return False, None
+        cached_at, value = entry
+        ttl = _NUM_CTX_POSITIVE_TTL if value else _NUM_CTX_NEGATIVE_TTL
+        if time.monotonic() - cached_at < ttl:
+            return True, value
+        _NUM_CTX_CACHE.pop(key, None)
+        return False, None
+
+
+def _num_ctx_cache_set(key: str, value: int | None) -> None:
+    with _NUM_CTX_CACHE_LOCK:
+        _NUM_CTX_CACHE[key] = (time.monotonic(), value)
+
+
+def _http_json_get(url: str, headers: dict[str, str] | None = None) -> Any | None:
+    try:
+        r = httpx.get(url, headers=headers or {}, timeout=_NUM_CTX_PROBE_TIMEOUT)
+        r.raise_for_status()
+        return r.json()
+    except Exception as exc:
+        _log.debug("num_ctx probe GET %s failed: %s", url, exc)
+        return None
+
+
+def _http_json_post(url: str, payload: dict[str, Any], headers: dict[str, str] | None = None) -> Any | None:
+    try:
+        r = httpx.post(url, json=payload, headers=headers or {}, timeout=_NUM_CTX_PROBE_TIMEOUT)
+        r.raise_for_status()
+        return r.json()
+    except Exception as exc:
+        _log.debug("num_ctx probe POST %s failed: %s", url, exc)
+        return None
+
+
+def _effective_provider_base_url(prov: dict[str, Any], prov_type: str) -> str:
+    """Provider-Basis-URL; ersetzt den Config-Default, wenn für Nicht-Ollama-Provider keine URL gesetzt wurde."""
+    base = str(prov.get("base_url") or "").strip().rstrip("/")
+    fallback = _DEFAULT_PROVIDER_BASE_URLS.get(prov_type, _DEFAULT_OLLAMA_BASE_URL)
+    if not base or (base == _DEFAULT_OLLAMA_BASE_URL and prov_type != "ollama"):
+        return fallback
+    return base
+
+
+def _as_positive_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def _is_context_field_name(name: Any) -> bool:
+    k = str(name or "").lower().replace("-", "_").replace(" ", "_")
+    if k in {
+        "context", "n_ctx", "num_ctx", "context_length", "context_window",
+        "context_window_size", "max_context_length", "max_position_embeddings",
+        "input_token_limit", "max_input_tokens", "max_prompt_tokens", "prompt_capacity",
+    }:
+        return True
+    if k.startswith("max_context"):
+        return True
+    return "context" in k and any(x in k for x in ("length", "window", "size", "token", "capacity"))
+
+
+def _normalize_model_id(name: Any) -> str:
+    n = str(name or "").strip().lower()
+    if n.startswith("models/"):
+        n = n[len("models/"):]
+    return n
+
+
+def _model_hints(*names: str) -> set[str]:
+    hints: set[str] = set()
+    for name in names:
+        n = _normalize_model_id(name)
+        if not n:
+            continue
+        hints.add(n)
+        if "/" in n:
+            hints.add(n.rsplit("/", 1)[-1])
+    return {x for x in hints if x}
+
+
+def _model_entry_matches(entry: Any, hints: set[str]) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    raw = entry.get("id") or entry.get("name") or entry.get("model") or ""
+    n = _normalize_model_id(raw)
+    if not n:
+        return False
+    variants = {n}
+    if "/" in n:
+        variants.add(n.rsplit("/", 1)[-1])
+    return bool(variants & hints)
+
+
+def _first_context_length(payload: Any, hints: set[str], depth: int = 0) -> int | None:
+    """Tastet Provider-Antworten nach einem plausiblen Context-Window-Feld ab."""
+    if payload is None or depth > 7:
+        return None
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            if _is_context_field_name(key):
+                n = _as_positive_int(value)
+                if n:
+                    return n
+        for value in payload.values():
+            n = _first_context_length(value, hints, depth + 1)
+            if n:
+                return n
+        return None
+    if isinstance(payload, list):
+        if hints:
+            for item in payload:
+                if _model_entry_matches(item, hints):
+                    n = _first_context_length(item, hints, depth + 1)
+                    if n:
+                        return n
+            return None
+        for item in payload:
+            n = _first_context_length(item, hints, depth + 1)
+            if n:
+                return n
+    return None
+
+
+def _num_ctx_cache_key(config: dict[str, Any], model_name: str | None) -> str:
+    resolved = resolve_model(config, model_name) or model_name or ""
+    prov, api_model = get_provider_config(config, resolved)
+    prov_type = str(prov.get("type", "ollama")).lower().strip()
+    return f"{prov_type}|{_effective_provider_base_url(prov, prov_type)}|{api_model or resolved}"
+
+
+def _probe_num_ctx_for_model(config: dict[str, Any], model_name: str | None) -> int | None:
+    """Liest Context-Feld providerseitig. Läuft nur, wenn Config kein num_ctx enthält."""
+    resolved = resolve_model(config, model_name) or model_name or ""
+    if not resolved:
+        return None
+    prov, api_model = get_provider_config(config, resolved)
+    model = (api_model or resolved or "").strip()
+    if not model:
+        return None
+    prov_type = str(prov.get("type", "ollama")).lower().strip()
+    base_url = _effective_provider_base_url(prov, prov_type)
+    api_key = prov.get("api_key")
+    hints = _model_hints(model, resolved, model_name or "")
+
+    if prov_type == "ollama":
+        data = _http_json_post(f"{base_url}/api/show", {"name": model}, headers=_auth_headers(api_key))
+        return _first_context_length(data, hints)
+
+    if prov_type in ("openai", "openai-compat", "deepseek"):
+        from miniassistant.openai_client import _api_headers as _oai_headers, _api_url as _oai_url
+
+        headers = _oai_headers(api_key or "")
+        model_path = quote(model, safe="/")
+        for url in (f"{_oai_url(base_url, '/models')}/{model_path}", _oai_url(base_url, "/models")):
+            ctx = _first_context_length(_http_json_get(url, headers), hints)
+            if ctx:
+                return ctx
+        return None
+
+    if prov_type == "google":
+        if not api_key:
+            return None
+        from miniassistant.google_client import GOOGLE_API_VERSION, _api_headers as _google_headers
+
+        headers = _google_headers(api_key)
+        model_path = quote(model, safe="/")
+        for url in (f"{base_url}/{GOOGLE_API_VERSION}/models/{model_path}", f"{base_url}/{GOOGLE_API_VERSION}/models"):
+            ctx = _first_context_length(_http_json_get(url, headers), hints)
+            if ctx:
+                return ctx
+        return None
+
+    if prov_type == "anthropic":
+        if not api_key:
+            return None
+        from miniassistant.claude_client import _api_headers as _anth_headers
+
+        headers = _anth_headers(api_key)
+        model_path = quote(model, safe="/")
+        for url in (f"{base_url}/v1/models/{model_path}", f"{base_url}/v1/models"):
+            ctx = _first_context_length(_http_json_get(url, headers), hints)
+            if ctx:
+                return ctx
+
+    return None
+
+
+def _configured_num_ctx_for_model(config: dict[str, Any], model_name: str | None) -> int | None:
+    """Explizit konfigurierter num_ctx – auch wenn der Aufrufer einen Alias nutzt."""
+    seen: set[str] = set()
+    for name in (model_name or "", resolve_model(config, model_name) or ""):
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        opts = get_options_for_model(config, name)
+        num = _as_positive_int(opts.get("num_ctx"))
+        if num:
+            return num
+        prov, _ = get_provider_config(config, name)
+        num = _as_positive_int(prov.get("num_ctx"))
+        if num:
+            return num
+    return None
+
+
 def get_num_ctx_for_model(config: dict[str, Any], model_name: str) -> int:
-    """Context-Größe (num_ctx) für ein Modell: model_options[model].num_ctx, sonst Provider-num_ctx, sonst 32768.
+    """Context-Größe: model_option, Provider-Option, dann Provider-API (gecacht), sonst DEFAULT_NUM_CTX.
     0 bedeutet 'nicht gesetzt / Server-Default' und wird ignoriert."""
-    opts = get_options_for_model(config, model_name)
-    num = opts.get("num_ctx")
-    if num is not None and int(num) > 0:
-        return int(num)
-    prov, _ = get_provider_config(config, model_name)
-    num = prov.get("num_ctx")
-    if num is not None and int(num) > 0:
-        return int(num)
-    return 32768
+    num = _configured_num_ctx_for_model(config, model_name)
+    if num:
+        return num
+
+    cache_key = _num_ctx_cache_key(config, model_name)
+    hit, value = _num_ctx_cache_get(cache_key)
+    if hit:
+        return value or DEFAULT_NUM_CTX
+
+    value = _probe_num_ctx_for_model(config, model_name)
+    _num_ctx_cache_set(cache_key, value)
+    return value or DEFAULT_NUM_CTX
+
+
+def context_length_from_payload(payload: Any, *model_names: str) -> int | None:
+    """Context-Feld aus einem Provider-Modellobjekt oder einer Modell-Liste extrahieren."""
+    return _first_context_length(payload, _model_hints(*model_names))
+
+
+def extract_model_payload(payload: Any, *model_names: str) -> Any | None:
+    """Modellobjekt aus Detail- oder Listen-Antwort holen, ohne dabei Context zu interpretieren."""
+    data = payload.get("data") if isinstance(payload, dict) and "data" in payload else payload
+    hints = _model_hints(*model_names)
+    if isinstance(data, list):
+        for item in data:
+            if _model_entry_matches(item, hints):
+                return item
+        return None
+    return data
+
+
+def get_configured_or_cached_num_ctx_for_model(config: dict[str, Any], model_name: str) -> int | None:
+    """num_ctx ohne Provider-Call: nur wenn explizit gesetzt oder bereits beim letzten Chat ermittelt."""
+    num = _configured_num_ctx_for_model(config, model_name)
+    if num:
+        return num
+    hit, value = _num_ctx_cache_get(_num_ctx_cache_key(config, model_name))
+    return value if hit else None
 
 
 def get_think_for_model(config: dict[str, Any], model_name: str) -> bool | str | None:

@@ -215,7 +215,7 @@ if "$VENV_DIR/bin/python3" -c "import mempalace; import chromadb" 2>/dev/null; t
 else
   echo "Hinweis: mempalace oder ChromaDB konnte nicht geladen werden. Erneut:"
   echo "  $VENV_DIR/bin/python3 -m pip install -e '.[mempalace]'"
-  echo "  Falls ChromaDB Probleme macht: $VENV_DIR/bin/python3 -m pip install 'chromadb>=0.5,<0.7'"
+  echo "  Falls ChromaDB/Embeddings Probleme macht: $VENV_DIR/bin/python3 -m pip install 'tokenizers>=0.15,<1.0'"
 fi
 # Matrix-E2EE (Entschlüsselung): pip install matrix-nio[e2e] – braucht libolm, cmake, make (s. o. System-Pakete)
 # macOS: python-olm findet brew-libolm nicht von allein — Header/Lib-Pfade explizit setzen.

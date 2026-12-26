@@ -23,7 +23,11 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from miniassistant.config import load_config
 from miniassistant.agent_loader import append_system_note, build_system_prompt
-from miniassistant.ollama_client import resolve_model
+from miniassistant.ollama_client import (
+    get_configured_or_cached_num_ctx_for_model,
+    get_num_ctx_for_model,
+    resolve_model,
+)
 from miniassistant.chat_loop import (
     chat_round,
     chat_round_stream,
@@ -101,6 +105,23 @@ def _collect_models(config: dict[str, Any]) -> list[dict[str, Any]]:
     seen: set[str] = set()
     now = int(time.time())
 
+    def _append(model_id: str, owner: str) -> None:
+        if model_id in seen:
+            return
+        seen.add(model_id)
+        obj = {
+            "id": model_id,
+            "object": "model",
+            "created": now,
+            "owned_by": owner,
+        }
+        # Kein Provider-Probe im Listen-Call – sonst wird /v1/models unnötig langsam.
+        ctx = get_configured_or_cached_num_ctx_for_model(config, model_id)
+        if ctx:
+            obj["num_ctx"] = ctx
+            obj["context_length"] = ctx
+        models.append(obj)
+
     for prov_name, prov_cfg in providers.items():
         if not isinstance(prov_cfg, dict):
             continue
@@ -109,45 +130,19 @@ def _collect_models(config: dict[str, Any]) -> list[dict[str, Any]]:
         prefix = "" if prov_name == default_prov else f"{prov_name}/"
         owner = prov_type  # z.B. "ollama", "openai", "anthropic"
 
-        # Default-Modell
         default = (prov_models.get("default") or "").strip()
         if default:
-            model_id = f"{prefix}{default}"
-            if model_id not in seen:
-                seen.add(model_id)
-                models.append({
-                    "id": model_id,
-                    "object": "model",
-                    "created": now,
-                    "owned_by": owner,
-                })
+            _append(f"{prefix}{default}", owner)
 
-        # Explizite Modellliste
         for m in prov_models.get("list") or []:
             name = (m or "").strip()
             if name:
-                model_id = f"{prefix}{name}"
-                if model_id not in seen:
-                    seen.add(model_id)
-                    models.append({
-                        "id": model_id,
-                        "object": "model",
-                        "created": now,
-                        "owned_by": owner,
-                    })
+                _append(f"{prefix}{name}", owner)
 
         # Aliases (Kurznamen wie "fast", "big", "sonnet")
-        for alias, target in (prov_models.get("aliases") or {}).items():
+        for alias in (prov_models.get("aliases") or {}):
             if alias:
-                alias_id = f"{prefix}{alias}"
-                if alias_id not in seen:
-                    seen.add(alias_id)
-                    models.append({
-                        "id": alias_id,
-                        "object": "model",
-                        "created": now,
-                        "owned_by": owner,
-                    })
+                _append(f"{prefix}{alias}", owner)
 
     return models
 
@@ -167,7 +162,14 @@ async def get_model(request: Request, model_id: str):
     models = _collect_models(config)
     for m in models:
         if m["id"] == model_id:
-            return JSONResponse(m)
+            out = dict(m)
+            try:
+                ctx = await asyncio.to_thread(get_num_ctx_for_model, config, model_id)
+                out["num_ctx"] = ctx
+                out["context_length"] = ctx
+            except Exception as exc:
+                _log.debug("openai_compat: num_ctx lookup failed for %s: %s", model_id, exc)
+            return JSONResponse(out)
     raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found")
 
 
