@@ -600,7 +600,8 @@ def _round_tool_sources(msgs: list[dict[str, Any]], user_content: str) -> str:
     return "\n".join(parts)
 
 
-def _research_gate_nudge(user_content: str, tokens: list[str] | None = None) -> str:
+def _research_gate_nudge(user_content: str, tokens: list[str] | None = None,
+                         already_streamed: bool = False) -> str:
     """Self-verification nudge, anchored to the CURRENT question (otherwise the model
     latches onto the wrong/old topic in a long conversation).
 
@@ -610,6 +611,10 @@ def _research_gate_nudge(user_content: str, tokens: list[str] | None = None) -> 
     memory → research first. Either way the reply must be the COMPLETE final answer,
     because the previous one was discarded and only this reply reaches the user.
 
+    already_streamed=True (chat_round_stream): die Antwort wurde bereits live gestreamt —
+    ein Volltext-Re-Emit würde sie dem User doppelt anzeigen. Der Nudge verlangt dann nur
+    noch Bestätigung bzw. kurze Korrektur statt der kompletten Antwort.
+
     Framed as an AUTOMATED SYSTEM check, not a user message — so the model does NOT
     apologize to the user ("du hast recht...") or mention the check. This matters
     especially for scheduled/autonomous tasks where there is no user to address."""
@@ -617,6 +622,30 @@ def _research_gate_nudge(user_content: str, tokens: list[str] | None = None) -> 
     if len(q) > 200:
         q = q[:200] + "…"
     tok_list = ", ".join(f"«{t}»" for t in (tokens or [])[:10]) or "(none isolated)"
+    if already_streamed:
+        # Antwort ist dem User bereits live gezeigt — nur Korrektur/Bestätigung nachliefern,
+        # damit die Verification die Nachricht nicht doppelt anzeigt.
+        ending = (
+            f"This concerns ONLY this question: «{q}»\n"
+            "IMPORTANT: Your previous answer was ALREADY delivered to the user in full "
+            "(live stream). Do NOT repeat it.\n"
+            "- All flagged values verified against tool output? → output EXACTLY this single "
+            "line and nothing else: ✅ Werte geprüft\n"
+            "- A value was wrong or unsupported and you corrected it? → output ONLY a short "
+            "correction note starting with \"Korrektur: \" containing the fixed value(s) — "
+            "not the complete answer.\n"
+            "Do NOT apologize, do NOT write \"you are right\" or \"that's not correct\", and do "
+            "NOT mention this verification step."
+        )
+    else:
+        ending = (
+            f"This concerns ONLY this question: «{q}»\n"
+            "IMPORTANT: Your previous answer was DISCARDED and never delivered. Whatever you write now "
+            "is the ONLY reply the user receives. Therefore output the COMPLETE final answer again in "
+            "the required format — never just a confirmation, explanation, or verification summary.\n"
+            "Do NOT apologize, do NOT write \"you are right\" or \"that's not correct\", and do NOT "
+            "mention this verification step. Just give the final answer directly as your normal reply."
+        )
     return (
         "[AUTOMATED SYSTEM VERIFICATION — this is NOT the user; the user did not say this. "
         "It is an internal fact-check by the MiniAssistant runtime.]\n"
@@ -629,12 +658,7 @@ def _research_gate_nudge(user_content: str, tokens: list[str] | None = None) -> 
         "- Value comes from your memory and is not backed by any tool output? → call `web_search` "
         "(then `read_url` for the relevant hits) and correct it. If you can't verify it: say so, "
         "invent nothing.\n"
-        f"This concerns ONLY this question: «{q}»\n"
-        "IMPORTANT: Your previous answer was DISCARDED and never delivered. Whatever you write now "
-        "is the ONLY reply the user receives. Therefore output the COMPLETE final answer again in "
-        "the required format — never just a confirmation, explanation, or verification summary.\n"
-        "Do NOT apologize, do NOT write \"you are right\" or \"that's not correct\", and do NOT "
-        "mention this verification step. Just give the final answer directly as your normal reply."
+        + ending
     )
 
 
@@ -7738,10 +7762,12 @@ def chat_round_stream(
                     _log.info("Research gate: unsourced tokens %s — self-verify nudge (attempt %d/%d, round %d)",
                               _gate_tokens, _research_gate_attempts, _research_gate_max, rounds)
                     yield {"type": "status", "message": "🔎 Zahlen-Check — verifiziere Antwort gegen Tool-Output"}
-                    if _rc in total_content:
-                        total_content = total_content.replace(_rc, "")
+                    # Stream: die Runde wurde bereits live gestreamt — wie im Non-Stream-Pfad
+                    # total_content zurückrollen und den Volltext neu generieren würde die
+                    # Antwort dem User DOPPELT anzeigen (Issue-Report 30.12.). Erste Kopie
+                    # stehen lassen; der Stream-Nudge verlangt nur noch Bestätigung/Korrektur.
                     msgs.append({"role": "assistant", "content": _rc, "thinking": _rt})
-                    msgs.append(_sys_nudge(_research_gate_nudge(user_content, _gate_tokens)))
+                    msgs.append(_sys_nudge(_research_gate_nudge(user_content, _gate_tokens, already_streamed=True)))
                     rounds += 1
                     continue
 
