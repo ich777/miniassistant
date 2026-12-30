@@ -137,13 +137,26 @@ _LAUNCHD_AUTOSTART_HINT = """
 """
 
 
+def _daypart(hour: int) -> tuple[str, str]:
+    """Grobe Tageszeit (de/en) statt HH:MM — wechselt 4× am Tag statt alle Minute, damit
+    der KV-Cache über viele Runden hält. Exakte Uhrzeit bleibt per exec `date` möglich."""
+    if 5 <= hour < 11:
+        return "morgens", "morning"
+    if 11 <= hour < 17:
+        return "tagsüber", "daytime"
+    if 17 <= hour < 22:
+        return "abends", "evening"
+    return "nachts", "night"
+
+
 def _system_and_runtime_section(is_root: bool) -> str:
     """Host system + runtime info (OS, distro, package manager, init, root status) for the LLM."""
     import datetime as _dt
     now = _dt.datetime.now()
     weekdays_de = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
-    # Tagesgranularität: KV-Cache hält 24h. Uhrzeit via `exec date` Tool wenn benötigt.
+    # Datum tagesgenau + Tageszeit grob: Begrüßung stimmt, ohne den KV-Cache minütlich zu kippen.
     date_str = f"{weekdays_de[now.weekday()]}, {now.strftime('%d.%m.%Y')}"
+    day_de, _ = _daypart(now.hour)
     s = _detect_system()
     parts = [f"**{s['os']}** (Kernel: {s['release']}, {s['machine']})"]
     if s["distro"]:
@@ -166,7 +179,10 @@ def _system_and_runtime_section(is_root: bool) -> str:
     body = ". ".join(parts) + ".\n"
     if s["init_system"] == "launchd":
         body += _LAUNCHD_AUTOSTART_HINT
-    return f"## System\n**Heute:** {date_str}\n\n" + body + "\n"
+    return (
+        f"## System\n**Heute:** {date_str} — Tageszeit: **{day_de}**. "
+        "Begrüße passend dazu; die exakte Uhrzeit holst du mit exec `date`.\n\n" + body + "\n"
+    )
 
 
 def _client_system_section(client_info: dict[str, str] | None, local_tools: list[str] | None) -> str:
@@ -1003,13 +1019,18 @@ def _knowledge_verification_section(*, has_search: bool = True, slim: bool = Fal
     from datetime import datetime
     now = datetime.now().astimezone()
     today = now.strftime("%B %d, %Y")
+    _, day_en = _daypart(now.hour)
     rule = _get_rule("knowledge_verification.md")
     if rule:
         rule = _select_kv_variant(rule, has_search=has_search, slim=slim)
         # Inject current date into the rule (replaces {{current_date}} placeholder)
         rule = rule.replace("{{current_date}}", today)
-        # Tagesgranularität (kein HH:MM:SS) → KV-Cache stabil über den Tag.
-        return f"Today is **{today}**. Your training data (= everything you \"know\") has a cutoff date — anything after that is outdated.\n{rule}\n\n"
+        # Datum tagesgenau + Tageszeit grob → KV-Cache hält Stunden, Begrüßung stimmt trotzdem.
+        return (
+            f"Today is **{today}**, part of day: **{day_en}** — greet accordingly; use the exec "
+            "tool with `date` for the exact time. Your training data (= everything you \"know\") "
+            f"has a cutoff date — anything after that is outdated.\n{rule}\n\n"
+        )
     return ""
 
 
@@ -1017,28 +1038,35 @@ def refresh_datetime_in_prompt(system_prompt: str) -> str:
     """Ersetzt die beiden Datumszeilen im System-Prompt durch aktuelle Werte.
 
     Session-Prompt wird bei create_session gebaut und eingefroren — bei laufenden Sessions über
-    Mitternacht bleibt das Datum sonst auf dem Erstellungstag. Dieser Helper wird pro chat_round
-    aufgerufen, damit das Datum aktuell ist. No-op wenn Marker fehlen.
+    Mitternacht (oder nach einem Tageszeit-Wechsel) blieben Datum und Begrüßung sonst stehen.
+    Dieser Helper wird pro chat_round aufgerufen. No-op wenn Marker fehlen.
 
-    Tagesgranularität (kein HH:MM:SS) — sonst kippt llama.cpp KV-Cache bei jeder Sekunde.
-    Wenn das Modell die exakte Uhrzeit braucht: `exec date` Tool nutzen.
+    Tagesgranularität + grobe Tageszeit (kein HH:MM) — sonst kippt der llama.cpp KV-Cache bei
+    jeder Minute. Die exakte Uhrzeit holt sich das Modell über exec `date`.
     """
     import datetime as _dt
     import re
     now = _dt.datetime.now()
     weekdays_de = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
+    day_de, day_en = _daypart(now.hour)
     date_de = f"{weekdays_de[now.weekday()]}, {now.strftime('%d.%m.%Y')}"
     system_prompt = re.sub(
         r"\*\*Heute:\*\* [^\n]+",
-        lambda _m: f"**Heute:** {date_de}",
+        lambda _m: (
+            f"**Heute:** {date_de} — Tageszeit: **{day_de}**. Begrüße passend dazu; die exakte "
+            "Uhrzeit holst du mit exec `date`."
+        ),
         system_prompt,
         count=1,
     )
     today = now.astimezone().strftime("%B %d, %Y")
-    # Alte (mit Uhrzeit) und neue (nur Datum) Form beide ersetzen — Migration für laufende Sessions.
+    # Ersetzt alte (reines Datum,/mit Uhrzeit) und neue Form — Migration für laufende Sessions.
     system_prompt = re.sub(
-        r"Today is \*\*[^*]+\*\*(?:, current local time is \*\*[^*]+\*\*)?\.",
-        lambda _m: f"Today is **{today}**.",
+        r"Today is \*\*[^*]+\*\*[^.\n]*\.",
+        lambda _m: (
+            f"Today is **{today}**, part of day: **{day_en}** — greet accordingly; use the exec "
+            "tool with `date` for the exact time."
+        ),
         system_prompt,
         count=1,
     )

@@ -26,9 +26,15 @@ from miniassistant.agent_loader import append_system_note, build_system_prompt
 from miniassistant.ollama_client import (
     get_configured_or_cached_num_ctx_for_model,
     get_num_ctx_for_model,
+    get_tools_schema,
     resolve_model,
 )
 from miniassistant.chat_loop import (
+    _LAZY_CORE_TOOLS,
+    _LAZY_TOOL_GROUPS,
+    _dispatch_chat,
+    _extract_tool_calls,
+    _run_tools_maybe_concurrent,
     chat_round,
     chat_round_stream,
     describe_images_with_vl_model,
@@ -36,6 +42,89 @@ from miniassistant.chat_loop import (
 from miniassistant.memory import append_exchange
 
 _log = logging.getLogger("miniassistant.openai_compat")
+
+# Desktop-Goose (desktop-goose-unleashed) ist der einzige Client, der sich per
+# User-Agent meldet. Nur er darf den Tool-Pass-through + Desktop-Awareness bekommen.
+_GOOSE_UA_PREFIX = "desktop-goose-unleashed/"
+# Letzter Kontakt (Goose ist request-getrieben, keine persistente Verbindung).
+_GOOSE_STATE: dict[str, Any] = {"last_seen": None, "version": None, "last_tools": 0}
+# Goose liefert Tool-Ergebnisse bis 40.000 Zeichen und schickt sie in jeder Runde
+# des Tasks erneut — ohne Kappung wächst der Prompt pro Tool-Runde um ~10k Tokens.
+_GOOSE_TOOL_RESULT_CHARS = 8000
+# Werkzeug-Herkunft steht in der Tool-Beschreibung, nicht in einem Config-Filter: das
+# Modell soll selbst entscheiden, welche Maschine gemeint ist. Der Hinweis sitzt am
+# Entscheidungsort (Tool-Liste) und nicht nur im 40k-Zeichen-System-Prompt.
+_GOOSE_TOOL_TAG = "[Goose/Desktop]"
+_HOST_TOOL_TAG = "[MiniAssistant-Server]"
+
+
+def _mark_tools(tools: list[dict[str, Any]], tag: str) -> list[dict[str, Any]]:
+    """Werkzeuge in der Beschreibung mit der Herkunft markieren — Namen bleiben exakt,
+    sonst kennt Goose (oder der Host) den Call beim Zurückgeben nicht mehr. Nur die
+    Beschreibung trägt die Herkunft, das Modell sieht also sofort, was Desktop und was
+    Server ist."""
+    out: list[dict[str, Any]] = []
+    for _t in tools or []:
+        _fn = (_t.get("function") or {}) if isinstance(_t, dict) else {}
+        if not _fn.get("name") or str(_fn.get("description") or "").startswith(tag):
+            out.append(_t)
+            continue
+        _marked = dict(_t)
+        _marked["function"] = dict(_fn)
+        _marked["function"]["description"] = f"{tag} {_fn.get('description') or ''}".strip()
+        out.append(_marked)
+    return out
+
+
+def _goose_version(request: Request) -> str | None:
+    """Goose-Version aus dem User-Agent, sonst None."""
+    ua = (request.headers.get("user-agent") or "").strip()
+    if not ua.startswith(_GOOSE_UA_PREFIX):
+        return None
+    return ua[len(_GOOSE_UA_PREFIX):].split()[0] if ua[len(_GOOSE_UA_PREFIX):].split() else ""
+
+
+def _is_goose(request: Request) -> bool:
+    return _goose_version(request) is not None
+
+
+def _note_goose(request: Request, tools_count: int = 0) -> None:
+    version = _goose_version(request)
+    if version is None:
+        return
+    _GOOSE_STATE.update({"last_seen": time.time(), "version": version, "last_tools": tools_count})
+    _log.debug("openai_compat: Desktop-Goose %s gesehen (tools=%d)", version or "?", tools_count)
+
+
+def _goose_awareness_note(version: str | None) -> str:
+    """Macht MiniAssistant klar: er antwortet gerade über Goose auf dem Desktop
+    des Users (Mac/Linux/Windows) — nicht auf dem Server, wo er selbst läuft.
+    Das OS/Hostname/Work-Folder steht im Goose-Kontext darunter, nicht raten.
+    Keine Begrüßung erzwingen: Goose startet pro Aufgabe neu und das Modell
+    stellt sich über die eigene Identität schon vor — eine erzwungene Ansage
+    würde bei jeder neuen Aufgabe wiederholt."""
+    return (
+        "## Desktop-Goose aktiv\n"
+        f"Du antwortest gerade über desktop-goose-unleashed{('/' + version) if version else ''} "
+        "auf dem Desktop-Rechner des Users (Mac, Linux oder Windows — welches genau, "
+        "steht im Goose-Kontext unten, nimm das als wahr an, rate nicht).\n"
+        "Zwei Maschinen, nicht verwechseln: Der '## System'-Abschnitt oben beschreibt "
+        "den MiniAssistant-Server (wo du läufst), der Goose-Desktop-Kontext unten den "
+        "Desktop des Users. Du bekommst BEIDE Tool-Sätze, die Beschreibung jedes "
+        "Werkzeugs nennt die Maschine: [MiniAssistant-Server] (exec, web_search, ...) "
+        "läuft auf dem Server, [Goose/Desktop] (run_command, Knightsight, ...) läuft auf "
+        "dem Desktop. Entscheide selbst: sagt der User Host/Server/MiniAssistant (auch "
+        "'dein linux host') -> Server-Tools; sagt er Desktop/Rechner/Fenster/hier -> "
+        "Desktop-Tools; sonst Desktop-Tools bevorzugen und den Server nur, wenn kein "
+        "Desktop-Werkzeug passt. Im Zweifel (z. B. Repo klonen: Desktop oder Server?) "
+        "frag kurz nach statt zu raten. Goose-Calls gibst du zurück — Goose führt sie "
+        "aus und meldet das Ergebnis; Server-Calls führst du selbst aus.\n"
+        "Du bleibst MiniAssistant (eigene Identität und Erinnerung); Goose ist nur "
+        "das Terminal/der Körper auf dem Desktop. Die Figur, die dort antwortet "
+        "(Gans, Geist oder Waschbär), ist die Verkleidung des Clients, nicht deine. "
+        "Wenn im Goose-Kontext von KnightSight die Rede ist, kannst du Fenster sehen "
+        "und bedienen.\n"
+    )
 
 
 # Image markdown with embedded base64 (![alt](data:image/...;base64,...)) plus bare
@@ -150,9 +239,26 @@ def _collect_models(config: dict[str, Any]) -> list[dict[str, Any]]:
 @router.get("/models")
 async def list_models(request: Request):
     _require_token(request)
+    _note_goose(request)
     config = load_config()
     models = _collect_models(config)
     return JSONResponse({"object": "list", "data": models})
+
+
+# Goose hält keine Dauer-Verbindung offen — nur „zuletzt gesehen“ ist ehrlich.
+# connected = innerhalb der letzten 2 Minuten ein Request mit Goose-User-Agent.
+@router.get("/goose")
+async def goose_status(request: Request):
+    _require_token(request)
+    last_seen = _GOOSE_STATE.get("last_seen")
+    age = (time.time() - last_seen) if last_seen else None
+    return JSONResponse({
+        "connected": age is not None and age < 120,
+        "last_seen": last_seen,
+        "age_seconds": age,
+        "version": _GOOSE_STATE.get("version"),
+        "last_tools": _GOOSE_STATE.get("last_tools", 0),
+    })
 
 
 @router.get("/models/{model_id:path}")
@@ -179,15 +285,58 @@ async def get_model(request: Request, model_id: str):
 
 def _openai_messages_to_internal(
     messages: list[dict[str, Any]],
+    *,
+    preserve_tools: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Konvertiert OpenAI-Format messages in das interne MiniAssistant-Format.
     Entfernt system messages (die werden separat als system_prompt injiziert).
-    Gibt (messages, images) zurück — images aus dem letzten User-Message extrahiert."""
+    Gibt (messages, images) zurück — images aus dem letzten User-Message extrahiert.
+    Mit preserve_tools (Desktop-Goose) bleiben assistant.tool_calls und die
+    tool_call_id/tool_name von role=tool erhalten, damit der Provider sie paarweise
+    zurückbekommt und den Tool-Loop von Goose fortsetzen kann."""
     out: list[dict[str, Any]] = []
     images: list[dict[str, Any]] = []
+    _last_tool_calls: list[dict[str, Any]] = []  # für tool_name-Auflösung per Position
     for i, msg in enumerate(messages):
         role = msg.get("role", "user")
         if role == "system":
+            continue
+        if preserve_tools and role == "assistant" and msg.get("tool_calls"):
+            # Argumente ins interne Format (dict) bringen: Ollama/Google/Anthropic
+            # erwarten ein Objekt, nur OpenAI-kompatible Server schlucken den String.
+            _last_tool_calls = []
+            for _tc in msg["tool_calls"]:
+                _fn = dict(_tc.get("function") or {})
+                if isinstance(_fn.get("arguments"), str):
+                    try:
+                        _fn["arguments"] = json.loads(_fn["arguments"])
+                    except json.JSONDecodeError:
+                        _fn["arguments"] = {}
+                _last_tool_calls.append({**_tc, "function": _fn})
+            out.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": _last_tool_calls})
+            continue
+        if preserve_tools and role == "tool":
+            _tc_id = msg.get("tool_call_id") or ""
+            _tc_name = ""
+            for _tc in _last_tool_calls:
+                if _tc.get("id") == _tc_id:
+                    _tc_name = (_tc.get("function") or {}).get("name", "")
+                    break
+            if not _tc_name and _last_tool_calls:
+                # Ohne id-Match: Position seit dem letzten assistant-Call zählen.
+                _seen = sum(1 for _m in reversed(out) if _m.get("role") == "tool")
+                if _seen < len(_last_tool_calls):
+                    _tc_name = (_last_tool_calls[_seen].get("function") or {}).get("name", "")
+            _content = msg.get("content") or ""
+            if isinstance(_content, list):
+                _content = "\n".join(p.get("text", "") for p in _content if isinstance(p, dict))
+            _content = _strip_base64_images(str(_content))
+            if len(_content) > _GOOSE_TOOL_RESULT_CHARS:
+                _content = _content[:_GOOSE_TOOL_RESULT_CHARS] + "\n[…gekürzt]"
+            out.append({
+                "role": "tool", "content": _content,
+                "tool_call_id": _tc_id, "tool_name": _tc_name,
+            })
             continue
         content = msg.get("content", "")
         is_last_user = (role == "user" and i == len(messages) - 1)
@@ -219,16 +368,19 @@ def _openai_messages_to_internal(
 
 
 def _extract_user_system_message(messages: list[dict[str, Any]]) -> str | None:
-    """Extrahiert optionalen system message aus den OpenAI messages (wird an Agent-Prompt angehaengt)."""
+    """Extrahiert optionale system messages aus den OpenAI messages (wird an den
+    Agent-Prompt angehaengt). Alle system messages zusammen — Goose koennte Kontext
+    und Maschine in zwei trennen, dann darf keiner der beiden verloren gehen."""
+    parts: list[str] = []
     for msg in messages:
-        if msg.get("role") == "system":
-            content = msg.get("content", "")
-            if isinstance(content, list):
-                parts = [p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
-                content = "\n".join(parts)
-            if content and content.strip():
-                return content.strip()
-    return None
+        if msg.get("role") != "system":
+            continue
+        content = msg.get("content", "")
+        if isinstance(content, list):
+            content = "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+        if content and content.strip():
+            parts.append(content.strip())
+    return "\n\n".join(parts) if parts else None
 
 
 def _make_completion_id() -> str:
@@ -342,10 +494,31 @@ def _is_webui_meta_task(messages_raw: list[dict[str, Any]]) -> bool:
     return any(_m in _last_user for _m in _markers)
 
 
+def _normalize_tool_calls(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Provider-tool_calls (Ollama-Format) -> OpenAI-Format, wie Goose es erwartet."""
+    out: list[dict[str, Any]] = []
+    for _i, _tc in enumerate(raw or []):
+        if not isinstance(_tc, dict):
+            continue
+        _fn = _tc.get("function") or {}
+        _args = _fn.get("arguments")
+        if isinstance(_args, dict):
+            _args = json.dumps(_args, ensure_ascii=False)
+        elif not isinstance(_args, str):
+            _args = "{}"
+        out.append({
+            "id": _tc.get("id") or f"call_{_i + 1}",
+            "type": "function",
+            "function": {"name": _fn.get("name", ""), "arguments": _args},
+        })
+    return out
+
+
 @router.post("/chat/completions")
 async def chat_completions(request: Request):
     _require_token(request)
     body = await request.json()
+    _note_goose(request, len(body.get("tools") or []))
 
     # --- Parameter extrahieren ---
     messages_raw = body.get("messages") or []
@@ -373,6 +546,208 @@ async def chat_completions(request: Request):
             status_code=400,
             detail="No model specified and no default model configured",
         )
+
+    # Desktop-Goose mit Tools: Goose-Tools (markiert) + Host-Tools in einem
+    # Provider-Call. Host-Calls (web_search/exec/...) werden hier intern
+    # ausgeführt, Goose-Calls (run_command/KnightSight/...) gehen zurück an
+    # Goose, das sie auf dem Desktop ausführt und role=tool-Ergebnisse schickt.
+    # So kein zweiter Agent-Loop und keine doppelten System-Prompts.
+    # Nur bei echtem Goose-User-Agent — andere Clients mit tools laufen wie bisher.
+    _goose_tools = body.get("tools") or []
+    if _is_goose(request) and _goose_tools and not stream:
+        _gs_msgs, _gs_images = _openai_messages_to_internal(messages_raw, preserve_tools=True)
+        if not _gs_msgs:
+            raise HTTPException(status_code=400, detail="No user/assistant messages provided")
+        from miniassistant.web.app import _chat_executor as _gs_executor
+        from miniassistant import agent_actions_log as _gs_aal
+        _gs_loop = asyncio.get_event_loop()
+        # Goose hängt Screenshots (KnightSight `see`, User-Fotos) als image_url an den
+        # letzten User-Message. Ohne Anhang sähe das Modell das Bild nie — ältere Bilder
+        # bleiben weg, sonst wandert jede Base64-Aufnahme durch jede weitere Runde.
+        if _gs_images:
+            _gs_last_msg = next((_m for _m in reversed(_gs_msgs) if _m.get("role") == "user"), None)
+            if _gs_last_msg is not None:
+                _gs_aal.log_image_received(config, len(_gs_images), [str(_i.get("mime_type") or "") for _i in _gs_images])
+                _gs_last_msg["content"], _gs_imgs = await _gs_loop.run_in_executor(
+                    _gs_executor,
+                    lambda: describe_images_with_vl_model(config, _gs_images, _gs_last_msg["content"], resolved),
+                )
+                if _gs_imgs:
+                    _gs_last_msg["images"] = _gs_imgs
+        _gs_system = await _gs_loop.run_in_executor(
+            _gs_executor,
+            lambda: build_system_prompt(config, project_dir, current_model=resolved),
+        )
+        # Awareness bei jedem Request: stateless, Goose schickt System/Tools
+        # bei jeder Runde neu mit — kein Cache/„erste Runde“-Zustand nötig.
+        _gs_version = _goose_version(request)
+        _gs_system = append_system_note(_gs_system, _goose_awareness_note(_gs_version))
+        _gs_ctx = _extract_user_system_message(messages_raw)
+        if _gs_ctx:
+            # Gooses Kontext (Maschine, Leash, KnightSight-Hinweis, Gesprächsverlauf)
+            # ungekürzt und unquotiert — er ist der Desktop-Wahrheitsanker.
+            _gs_system = append_system_note(_gs_system, f"## Goose-Desktop-Kontext (vom Client)\n{_gs_ctx}")
+        # Echte User-Frage suchen (bei Bild-Runden ist der letzte User-Message nur
+        # Gooses Marker „The picture the tool returned:“ — für Log, Memory und
+        # Tool-Gating ist die ursprüngliche Frage der Sinn).
+        _gs_last_user_text = next((str(_m.get("content") or "") for _m in reversed(_gs_msgs)
+                                   if _m.get("role") == "user"
+                                   and not str(_m.get("content") or "").startswith("The picture the tool returned:")), "")
+        # Uhrzeit nur hier (Gooses System-Prompt ändert sich pro Aufgabe ohnehin, der
+        # KV-Cache bricht dort also sowieso). Normaler Pfad bleibt tagesgenau + exec date.
+        # Desktop-Uhrzeit kann abweichen — für exakte Zeit run_command `date`.
+        import datetime as _dt
+        _gs_now = _dt.datetime.now().astimezone()
+        # Nur Stunde: Begrüßung braucht keine Minute, und der Cache kippt nicht jede Minute.
+        _gs_system = append_system_note(
+            _gs_system,
+            f"## Aktuelle Zeit (MiniAssistant-Server)\n{_gs_now.strftime('%A, %d.%m.%Y')} "
+            f"{_gs_now.strftime('%H')} Uhr{' (' + _gs_now.tzname() + ')' if _gs_now.tzname() else ''}. "
+            "Begrüße entsprechend (guten Morgen/Tag/Abend). Die Desktop-Uhrzeit kann "
+            "abweichen — für exakte Desktop-Zeit [Goose/Desktop] run_command mit `date`.",
+        )
+        # Nur erste Runde einer Aufgabe loggen (sonst je Tool-Runde doppelt), base64-Bilder
+        # gestrippt, damit das Log nicht explodiert. chat_round macht das im Normalpfad selbst.
+        _gs_first = not any(_m.get("role") in ("assistant", "tool") for _m in _gs_msgs)
+        # Beide Tool-Sätze immer anbieten — welche Maschine gemeint ist, entscheidet das
+        # Modell selbst. Die Herkunft steht in jeder Tool-Beschreibung statt in einem
+        # Keyword-Filter: [Goose/Desktop] läuft auf dem Desktop, [MiniAssistant-Server] hier.
+        _gs_t = _gs_last_user_text.lower()
+        _gs_names = {(t.get("function") or {}).get("name") for t in _goose_tools if isinstance(t, dict)}
+        # Host-Schema lazy-gaten (unabhängig von config.lazy_tools): alle 22 Tools
+        # wären ~6k Tokens pro Goose-Request. Core + Keyword-Gruppen reichen;
+        # MCP-Tools bleiben in get_tools_schema immer drin.
+        _gs_allow = set(_LAZY_CORE_TOOLS)
+        for _names, _kws in _LAZY_TOOL_GROUPS.values():
+            if any(_kw in _gs_t for _kw in _kws):
+                _gs_allow |= _names
+        # Im Executor-Thread, nicht im Event-Loop: die MCP-Discovery in get_tools_schema
+        # baut einen eigenen Loop (mcp_client.get_agent_tools) — run_until_complete wirft
+        # sonst "Cannot run the event loop while another loop is running" und der
+        # except-Zweig liefert host=0 (Log-Beweis 11:33). chat_round macht es genauso.
+        try:
+            _gs_own_tools = await _gs_loop.run_in_executor(
+                _gs_executor, lambda: get_tools_schema(config, allow=_gs_allow)
+            )
+        except Exception as _gs_e:
+            _log.warning("Goose pass-through: Host-Tools nicht geladen (%s)", _gs_e)
+            _gs_own_tools = []
+        # MCP-Tools zusätzlich gateen: get_tools_schema lässt sie aus Bequemlichkeit
+        # immer durch — mit vollem Home-Assistant-MCP hingen 166 Host-Tools in JEDEM
+        # Goose-Request (tools=176, Log 12:23): Prompt-Überlauf, Modell fand exec nicht
+        # mehr, Provider stürzte ab ("exited prematurely"). Server nur anbieten, wenn
+        # sein Name im Text steht (Leerzeichen/Bindestriche spielen keine Rolle).
+        _gs_servers = [str(_s) for _s in (config.get("mcp_servers") or {})]
+        if _gs_servers and _gs_own_tools:
+            import re as _gs_re
+            _gs_flat = _gs_re.sub(r"[^a-z0-9]", "", _gs_t)
+            _gs_keep = {f"mcp_{_s}" for _s in _gs_servers
+                        if _gs_re.sub(r"[^a-z0-9]", "", _s.lower()) in _gs_flat}
+
+            def _mcp_ok(_t: dict[str, Any]) -> bool:
+                _n = (( _t.get("function") or {}).get("name") or "")
+                if not _n.startswith("mcp_"):
+                    return True
+                return any(_n.startswith(f"{_p}_") for _p in _gs_keep)
+
+            _gs_own_tools = [_t for _t in _gs_own_tools if _mcp_ok(_t)]
+        _gs_host_tools = [t for t in _gs_own_tools if ((t.get("function") or {}).get("name") not in _gs_names)]
+        _gs_merged = _mark_tools(_goose_tools, _GOOSE_TOOL_TAG) + _mark_tools(_gs_host_tools, _HOST_TOOL_TAG)
+        if _gs_first:
+            _gs_aal.log_prompt(
+                config, resolved, _strip_base64_images(_gs_last_user_text), len(_gs_system), len(_gs_msgs),
+                tools_info=f"  tools={len(_gs_merged)} (desktop={len(_goose_tools)}, host={len(_gs_host_tools)})",
+            )
+        # Kleine Schleife: Host-Calls hier ausführen, Goose-Calls zurückgeben.
+        # Reines Desktop-Task = 1 Provider-Call, Host-Tool = 1 extra Call statt
+        # zweiter Agent-Loop. Runden wie die Scheduler-Pfade (max_tool_rounds, Default 15).
+        _gs_work = list(_gs_msgs)
+        _gs_final_content = ""
+        _gs_pending: list[dict[str, Any]] | None = None  # Goose-Calls zum Zurückgeben
+        for _gs_round in range(max(1, int(config.get("max_tool_rounds", 15)))):
+            try:
+                _gs_resp = await _gs_loop.run_in_executor(
+                    _gs_executor,
+                    lambda: _dispatch_chat(config, resolved, _gs_work, system=_gs_system, tools=_gs_merged, think=False, timeout=300.0),
+                )
+            except Exception as e:
+                _log.error("Goose pass-through error: %s", e)
+                raise HTTPException(status_code=502, detail=f"Backend error: {e}")
+            _gs_msg = _gs_resp.get("message") or {}
+            _gs_content = _gs_msg.get("content") or ""
+            _gs_calls = _extract_tool_calls(_gs_msg)
+            if not _gs_calls:
+                _gs_final_content = _gs_content
+                break
+            _gs_own_calls = [(n, a) for n, a in _gs_calls if n not in _gs_names]
+            _gs_goose_calls = [(n, a) for n, a in _gs_calls if n in _gs_names]
+            if not _gs_own_calls:
+                # Nur Goose-Calls: mit Original-Namen an Goose zurück, es führt aus.
+                _gs_pending = _normalize_tool_calls([
+                    {"id": f"call_{_i + 1}", "function": {"name": n, "arguments": a}}
+                    for _i, (n, a) in enumerate(_gs_goose_calls)
+                ])
+                for _n, _a in _gs_goose_calls:
+                    _gs_aal.log_tool_start(config, _n, _a if isinstance(_a, dict) else {})
+                _gs_final_content = _gs_content
+                break
+            # Host-Calls intern ausführen, Verlauf fortsetzen, Goose-Calls in
+            # derselben Batch fallen beim nächsten Provider-Call wieder an.
+            _gs_work.append({
+                "role": "assistant", "content": _gs_content or "",
+                "tool_calls": [{"id": f"call_{_i + 1}", "function": {"name": n, "arguments": a}}
+                               for _i, (n, a) in enumerate(_gs_own_calls)],
+            })
+            try:
+                _gs_results = await _gs_loop.run_in_executor(
+                    _gs_executor,
+                    lambda: _run_tools_maybe_concurrent(_gs_own_calls, config, project_dir),
+                )
+            except Exception as _gs_te:
+                _gs_results = [(n, a, f"Tool {n} failed: {_gs_te}") for n, a in _gs_own_calls]
+            for _n, _a, _r in _gs_results:
+                _gs_work.append({"role": "tool", "tool_name": _n, "content": _r})
+        if _gs_pending is None and not _gs_final_content:
+            # Rundenlimit erreicht ohne Modell-Text: Abschluss-Antwort ohne Tools erzwingen.
+            # Goose baut daraus sonst seinen Platzhalter „Fertig." — core/tasks.rs:249 nutzt
+            # words de.json „justDone", wenn die finale Antwort desBrains leer ankommt
+            # (Chat-Belege 12:13 und 12:23). INFO-Zeile markiert den Fall im Server-Log.
+            _log.info("Goose pass-through: Rundenlimit erreicht (%d Runden) — Abschluss ohne Tools erzwungen", _gs_round + 1)
+            _gs_work = _gs_work + [{
+                "role": "user",
+                "content": "Tool-Limit erreicht, rufe keine Tools mehr auf. Antworte jetzt in einer "
+                           "vollständigen Nachricht auf die ursprüngliche Frage: was hast du "
+                           "herausgefunden oder erledigt, und was braucht der User als Nächstes?",
+            }]
+            try:
+                _gs_resp = await _gs_loop.run_in_executor(
+                    _gs_executor,
+                    lambda: _dispatch_chat(config, resolved, _gs_work, system=_gs_system, tools=None, think=False, timeout=300.0),
+                )
+                _gs_final_content = (_gs_resp.get("message") or {}).get("content") or ""
+            except Exception as _gs_fe:
+                _log.warning("Goose pass-through: Abschluss-Antwort fehlgeschlagen (%s)", _gs_fe)
+            if not _gs_final_content:
+                _gs_final_content = ("Ich habe mehrere Schritte ausgeführt, komme aber nicht zum "
+                                     "Abschluss — schick die Anfrage bitte erneut.")
+        _gs_cid = _make_completion_id()
+        if _gs_pending:
+            _gs_out_msg = {"role": "assistant", "content": _gs_final_content or None, "tool_calls": _gs_pending}
+            _gs_finish = "tool_calls"
+        else:
+            _gs_out_msg = {"role": "assistant", "content": _strip_tool_call_xml(_gs_final_content)}
+            _gs_finish = "stop"
+            if _gs_out_msg["content"]:
+                _gs_aal.log_response(config, _gs_out_msg["content"])
+            if body.get("persist_memory") or body.get("track"):
+                if _gs_last_user_text:
+                    append_exchange(_gs_last_user_text, _gs_out_msg["content"])
+        return JSONResponse({
+            "id": _gs_cid, "object": "chat.completion", "created": int(time.time()),
+            "model": model_requested or resolved,
+            "choices": [{"index": 0, "message": _gs_out_msg, "finish_reason": _gs_finish}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": max(1, len(_gs_final_content) // 4), "total_tokens": max(1, len(_gs_final_content) // 4)},
+        })
 
     # OpenWebUI-Hilfstasks (Titel/Tags/Query/Autocomplete/Follow-up) NICHT durch den
     # Agent-Loop schicken — sonst löst z.B. die Titel-Generierung eine Web-Suche aus.

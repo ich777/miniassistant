@@ -87,14 +87,14 @@ def _ts() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def log_prompt(config: dict[str, Any], model: str, user_content: str, system_prompt_len: int, messages_count: int) -> None:
+def log_prompt(config: dict[str, Any], model: str, user_content: str, system_prompt_len: int, messages_count: int, tools_info: str = "") -> None:
     """Loggt den User-Prompt und Kontext-Info."""
     paths = _log_paths(config)
     if not paths:
         return
     lines = [
         f"\n---\n",
-        f"[{_ts()}] PROMPT  model={model}  system_chars={system_prompt_len}  history={messages_count} msgs\n",
+        f"[{_ts()}] PROMPT  model={model}  system_chars={system_prompt_len}  history={messages_count} msgs{tools_info}\n",
         f"User: {user_content}\n",
     ]
     _write_all(paths, "".join(lines))
