@@ -45,9 +45,10 @@ _log = logging.getLogger("miniassistant.openai_compat")
 
 # Desktop-Goose (desktop-goose-unleashed) ist der einzige Client, der sich per
 # User-Agent meldet. Nur er darf den Tool-Pass-through + Desktop-Awareness bekommen.
+# Erkenntnis ist rein pro Request — kein Server-seitiger Verbindungszustand. Der
+# Status-Endpoint /v1/goose hatte keinen Abnehmer und wurde entfernt; Goose-Traffic
+# steht als INFO-Zeile im Server-Log (einzige Diagnose, extern ist nur /v1 offen).
 _GOOSE_UA_PREFIX = "desktop-goose-unleashed/"
-# Letzter Kontakt (Goose ist request-getrieben, keine persistente Verbindung).
-_GOOSE_STATE: dict[str, Any] = {"last_seen": None, "version": None, "last_tools": 0}
 # Goose liefert Tool-Ergebnisse bis 40.000 Zeichen und schickt sie in jeder Runde
 # des Tasks erneut — ohne Kappung wächst der Prompt pro Tool-Runde um ~10k Tokens.
 _GOOSE_TOOL_RESULT_CHARS = 8000
@@ -56,6 +57,8 @@ _GOOSE_TOOL_RESULT_CHARS = 8000
 # Entscheidungsort (Tool-Liste) und nicht nur im 40k-Zeichen-System-Prompt.
 _GOOSE_TOOL_TAG = "[Goose/Desktop]"
 _HOST_TOOL_TAG = "[MiniAssistant-Server]"
+# Goose leitet Screenshot-Runden mit diesem Marker ein — kein echter User-Turn.
+_GOOSE_IMG_MARKER = "The picture the tool returned:"
 
 
 def _mark_tools(tools: list[dict[str, Any]], tag: str) -> list[dict[str, Any]]:
@@ -88,12 +91,18 @@ def _is_goose(request: Request) -> bool:
     return _goose_version(request) is not None
 
 
-def _note_goose(request: Request, tools_count: int = 0) -> None:
+def _note_goose(request: Request, tools_count: int | None = None, stream: bool | None = None) -> None:
+    """Loggt jeden Request vom Goose-User-Agent — bei Desktop-Tool-Problemen die
+    einzige Diagnose außer Reproduktion: wie viele Tools kommen an, wird gestreamt?"""
     version = _goose_version(request)
     if version is None:
         return
-    _GOOSE_STATE.update({"last_seen": time.time(), "version": version, "last_tools": tools_count})
-    _log.debug("openai_compat: Desktop-Goose %s gesehen (tools=%d)", version or "?", tools_count)
+    extra = ""
+    if tools_count is not None:
+        extra += f" tools={tools_count}"
+    if stream is not None:
+        extra += f" stream={stream}"
+    _log.info("openai_compat: Desktop-Goose %s gesehen%s", version or "?", extra)
 
 
 def _goose_awareness_note(version: str | None) -> str:
@@ -243,22 +252,6 @@ async def list_models(request: Request):
     config = load_config()
     models = _collect_models(config)
     return JSONResponse({"object": "list", "data": models})
-
-
-# Goose hält keine Dauer-Verbindung offen — nur „zuletzt gesehen“ ist ehrlich.
-# connected = innerhalb der letzten 2 Minuten ein Request mit Goose-User-Agent.
-@router.get("/goose")
-async def goose_status(request: Request):
-    _require_token(request)
-    last_seen = _GOOSE_STATE.get("last_seen")
-    age = (time.time() - last_seen) if last_seen else None
-    return JSONResponse({
-        "connected": age is not None and age < 120,
-        "last_seen": last_seen,
-        "age_seconds": age,
-        "version": _GOOSE_STATE.get("version"),
-        "last_tools": _GOOSE_STATE.get("last_tools", 0),
-    })
 
 
 @router.get("/models/{model_id:path}")
@@ -518,7 +511,6 @@ def _normalize_tool_calls(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
 async def chat_completions(request: Request):
     _require_token(request)
     body = await request.json()
-    _note_goose(request, len(body.get("tools") or []))
 
     # --- Parameter extrahieren ---
     messages_raw = body.get("messages") or []
@@ -527,6 +519,7 @@ async def chat_completions(request: Request):
 
     model_requested = (body.get("model") or "").strip()
     stream = bool(body.get("stream", False))
+    _note_goose(request, tools_count=len(body.get("tools") or []), stream=stream)
     # temperature, max_tokens etc. werden akzeptiert aber nicht direkt weitergeleitet
     # (MiniAssistant nutzt die Provider-Konfiguration)
 
@@ -553,8 +546,11 @@ async def chat_completions(request: Request):
     # Goose, das sie auf dem Desktop ausführt und role=tool-Ergebnisse schickt.
     # So kein zweiter Agent-Loop und keine doppelten System-Prompts.
     # Nur bei echtem Goose-User-Agent — andere Clients mit tools laufen wie bisher.
+    # stream=true ist erlaubt: interne Runden laufen non-stream, das Ergebnis geht als
+    # SSE-Chunks raus (Goose streamt seit dem Client-Update standardmäßig — sonst fielen
+    # die Desktop-Tools kommentarlos weg).
     _goose_tools = body.get("tools") or []
-    if _is_goose(request) and _goose_tools and not stream:
+    if _is_goose(request) and _goose_tools:
         _gs_msgs, _gs_images = _openai_messages_to_internal(messages_raw, preserve_tools=True)
         if not _gs_msgs:
             raise HTTPException(status_code=400, detail="No user/assistant messages provided")
@@ -592,7 +588,7 @@ async def chat_completions(request: Request):
         # Tool-Gating ist die ursprüngliche Frage der Sinn).
         _gs_last_user_text = next((str(_m.get("content") or "") for _m in reversed(_gs_msgs)
                                    if _m.get("role") == "user"
-                                   and not str(_m.get("content") or "").startswith("The picture the tool returned:")), "")
+                                   and not str(_m.get("content") or "").startswith(_GOOSE_IMG_MARKER)), "")
         # Uhrzeit nur hier (Gooses System-Prompt ändert sich pro Aufgabe ohnehin, der
         # KV-Cache bricht dort also sowieso). Normaler Pfad bleibt tagesgenau + exec date.
         # Desktop-Uhrzeit kann abweichen — für exakte Zeit run_command `date`.
@@ -606,9 +602,26 @@ async def chat_completions(request: Request):
             "Begrüße entsprechend (guten Morgen/Tag/Abend). Die Desktop-Uhrzeit kann "
             "abweichen — für exakte Desktop-Zeit [Goose/Desktop] run_command mit `date`.",
         )
-        # Nur erste Runde einer Aufgabe loggen (sonst je Tool-Runde doppelt), base64-Bilder
-        # gestrippt, damit das Log nicht explodiert. chat_round macht das im Normalpfad selbst.
-        _gs_first = not any(_m.get("role") in ("assistant", "tool") for _m in _gs_msgs)
+        # PROMPT je neuem User-Turn loggen (base64-Bilder gestrippt, damit das Log nicht
+        # explodiert). Goose hängt bei jedem Turn die komplette Historie mit — ein
+        # „nur erste Runde der Aufgabe"-Gate ließ jeden Folgeprompt unvermerkter durchlaufen.
+        # Tool-Runden enden mit role=tool und Bildmarker-Runden sind keine neuen Fragen —
+        # beide überspringen wir gegen Duplikate.
+        _gs_last_m = _gs_msgs[-1] if _gs_msgs else {}
+        _gs_new_turn = (_gs_last_m.get("role") == "user"
+                        and not str(_gs_last_m.get("content") or "").startswith(_GOOSE_IMG_MARKER))
+        # Frisch eingetroffene Goose-Tool-Ergebnisse ins Log: die neuen role=tool-Messages
+        # stehen am History-Ende; ältere wurden bei ihrem ersten Antreffen schon geloggt
+        # (Goose schickt sie jede Runde erneut mit).
+        _gs_new_results: list[dict[str, Any]] = []
+        for _gs_tm in reversed(_gs_msgs):
+            if _gs_tm.get("role") != "tool":
+                if _gs_tm.get("role") == "user" and str(_gs_tm.get("content") or "").startswith(_GOOSE_IMG_MARKER):
+                    continue
+                break
+            _gs_new_results.append(_gs_tm)
+        for _gs_tm in reversed(_gs_new_results):
+            _gs_aal.log_tool_result(config, _gs_tm.get("tool_name") or "unknown", _gs_tm.get("content") or "")
         # Beide Tool-Sätze immer anbieten — welche Maschine gemeint ist, entscheidet das
         # Modell selbst. Die Herkunft steht in jeder Tool-Beschreibung statt in einem
         # Keyword-Filter: [Goose/Desktop] läuft auf dem Desktop, [MiniAssistant-Server] hier.
@@ -653,7 +666,7 @@ async def chat_completions(request: Request):
             _gs_own_tools = [_t for _t in _gs_own_tools if _mcp_ok(_t)]
         _gs_host_tools = [t for t in _gs_own_tools if ((t.get("function") or {}).get("name") not in _gs_names)]
         _gs_merged = _mark_tools(_goose_tools, _GOOSE_TOOL_TAG) + _mark_tools(_gs_host_tools, _HOST_TOOL_TAG)
-        if _gs_first:
+        if _gs_new_turn:
             _gs_aal.log_prompt(
                 config, resolved, _strip_base64_images(_gs_last_user_text), len(_gs_system), len(_gs_msgs),
                 tools_info=f"  tools={len(_gs_merged)} (desktop={len(_goose_tools)}, host={len(_gs_host_tools)})",
@@ -742,6 +755,36 @@ async def chat_completions(request: Request):
             if body.get("persist_memory") or body.get("track"):
                 if _gs_last_user_text:
                     append_exchange(_gs_last_user_text, _gs_out_msg["content"])
+        if stream:
+            # Goose streamt: Ergebnis als SSE. Die Tool-Runden liefen intern non-stream —
+            # Content und Tool-Calls werden als Deltas nachgeliefert, damit Gooses
+            # OpenAI-Parser den Tool-Loop regulär fortsetzt (finish_reason bleibt gleich).
+            _gs_sse_text = _gs_out_msg.get("content") or ""
+
+            def _gs_chunk(_delta: dict[str, Any], _finish: str | None = None) -> str:
+                return "data: " + json.dumps({
+                    "id": _gs_cid, "object": "chat.completion.chunk", "created": int(time.time()),
+                    "model": model_requested or resolved, "system_fingerprint": _SYSTEM_FINGERPRINT,
+                    "choices": [{"index": 0, "delta": _delta, "finish_reason": _finish}],
+                }, ensure_ascii=False) + "\n\n"
+
+            async def _gs_stream():
+                yield _gs_chunk({"role": "assistant"})
+                for _i in range(0, len(_gs_sse_text), 4096):
+                    yield _gs_chunk({"content": _gs_sse_text[_i:_i + 4096]})
+                for _i, _tc in enumerate(_gs_pending or []):
+                    _fn = _tc.get("function") or {}
+                    yield _gs_chunk({"tool_calls": [{
+                        "index": _i, "id": _tc.get("id") or f"call_{_i + 1}", "type": "function",
+                        "function": {"name": _fn.get("name", ""), "arguments": _fn.get("arguments") or "{}"},
+                    }]})
+                yield _gs_chunk({}, _gs_finish)
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(
+                _gs_stream(), media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
         return JSONResponse({
             "id": _gs_cid, "object": "chat.completion", "created": int(time.time()),
             "model": model_requested or resolved,
